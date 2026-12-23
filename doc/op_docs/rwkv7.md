@@ -85,8 +85,8 @@ T = steps，H = heads，C = channels，均为正整数。下表给出连续存�
 
 ### 类型限制
 
-- forward 全部张量为 FP32，要求 T × H × 384 不超过 INT_MAX。decode 仅 cache 为 FP32。其余张量均为 FP16。
-- mix 和 ffn_pointwise 的 C 必须是 64 的倍数。adjust_kv 和 gate_outputs 的 C 必须是 16 的倍数。
+- forward 全部张量为 FP32，要求 T × H × 384 不超过 INT_MAX。forward 和 decode 的 H × 4096 不超过 INT_MAX。decode 仅 cache 为 FP32。其余张量均为 FP16。
+- mix 和 ffn_pointwise 的 C 必须是 64 的倍数。mix 还要求 6 × C 不超过 INT_MAX。prepare_kv 和 time_mix_output 要求 H × 64 不超过 INT_MAX。adjust_kv 和 gate_outputs 的 C 必须是 16 的倍数。
 - 两个 Prefill 混合接口要求 C 为 64 的倍数且不超过 4096，分支数 × T × C 不超过 INT_MAX。每次传入一条连续序列，避免跨请求移位。
 - ffn_pointwise 的 mix=1 表示混合并可写回历史输入。mix=0 表示平方激活，此时 old、coeff、next_shift 均传 None。
 
@@ -96,12 +96,32 @@ T = steps，H = heads，C = channels，均为正整数。下表给出连续存�
 - 单步递推直接读取 FP16 向量并原地更新 FP32 状态，避免每步重打包和完整状态复制。
 - 六路混合共享输入差值，保留 FP16 中间舍入。输出融合将按头归一化、补偿项和门控放在同一次调用内。
 
-当前验证使用 Python 数值对照和图回放。尚无 tecotest 单算子硬件计时数据。
+### 单算子自测
+
+SDAA Runtime 3.3.0，单设备，预热 3 次、计时 50 次。表中为 tecotest 的 Average Hardware Time，单位从 ms 换算为 μs，未包含 Python 调用和模型调度。
+[输入文件](../../test/zoo/teco/rwkv7/test_case/)按 case 编号索引。以下测例使用 H=8、D=64、C=512，多步输入 T=9。
+
+| 测例 | 接口或模式 | 硬件平均耗时（μs） |
+|---|---|---:|
+| case_0 | forward | 19.256 |
+| case_1 | decode | 20.042 |
+| case_2 | mix | 3.123 |
+| case_3 | prefill_mix | 14.496 |
+| case_4 | prefill_channel_mix | 5.882 |
+| case_5 | adjust_kv | 12.861 |
+| case_6 | prepare_kv | 7.357 |
+| case_7 | time_mix_output | 7.189 |
+| case_8 | ffn_pointwise，输入混合 | 4.137 |
+| case_9 | ffn_pointwise，平方激活 | 2.615 |
+| case_10 | gate_outputs | 17.227 |
+
+六路 Prefill 混合的片上数组包含 40 KiB 输入、32 KiB 差值、32 KiB 输出、48 KiB 权重，合计 152 KiB。该估算只计显式数组，未包含编译器临时空间。
 
 ## 分支派发
 
-Python 绑定使用 PrivateUse1 调度，设置当前设备和执行流。C 接口校验参数后直接调用 SDAA launcher。
-这些入口的布局和状态写回语义固定，内核根据形状选择实现，无需调用方传算法编号。当前路径未接入 RUN_OP 或插件接口。
+Python 绑定使用 PrivateUse1 调度，设置当前设备和执行流。C 接口校验参数并构造 UAL 参数结构体，通过 RUN_OP 调用 BaseOp 的 find 和 run。
+findImpl 根据形状和模式选择内核，run 在 handle 绑定的流上执行。两个 Prefill 接口共享分发器，按分支数 1 或 6 选择模板。
+本算子族用于 PyTorch eager 与 SDAAGraph 路径。调用方显式管理状态和输出缓冲区，当前没有提供独立的推理插件接口。
 
 | 接口 | 选择条件 | 执行方式 |
 |---|---|---|
@@ -114,6 +134,8 @@ Python 绑定使用 PrivateUse1 调度，设置当前设备和执行流。C 接�
 
 - [Python 导出](../../api/tecoops/__init__.py) 和 [PyTorch 注册与参数校验](../../api/rwkv7.cpp)
 - [C 接口实现](../../teco/interface/ops/rwkv7.cpp) 和 [设备内核](../../teco/ual/kernel/rwkv7/rwkv7.scpp)
+- [UAL 参数结构体](../../teco/ual/args/rwkv7_args.h) 和 [分支派发](../../teco/ual/ops/rwkv7/rwkv7.hpp)
+- [Zoo 参数定义](../../test/test_proto/tecokernel/rwkv7.proto) 和 [C++ CPU 参考计算](../../test/zoo/teco/rwkv7/rwkv7.cpp)
 - [Python 单元测试](../../python_api_test/test_rwkv7.py)
 
 ## 使用示例
@@ -147,4 +169,15 @@ python -m pytest -v python_api_test/test_rwkv7.py
 ```
 
 测试覆盖多步递推、连续 8 次图回放、移位状态读写、FP16 舍入、分块尾部和门控输出。
-CI 使用脚本入口时需确保算子列表包含 rwkv7。若源码包缺少 Git 元数据，可以直接运行上述命令。
+
+### C++ Zoo 与 CI
+
+在构建好 SDAA 库和测试程序后，从仓库根目录运行以下命令。11 组测例覆盖 10 个接口，其中 FFN 分两种模式。Decode 的第二个输出与输入缓存共享存储，逐项对照 CPU 计算得到的读出和末状态。参考计算在 FP16 中间舍入时模拟次正规数归零。
+
+```bash
+cd test
+source env.sh
+./build/demo --gid=0 --gtest_filter='teco_rwkv7/*' --warm_repeat=3 --perf_repeat=50
+```
+
+在具备完整 CI 依赖的镜像中，可从仓库根目录执行 `(cd tools && AFFECT_OPS=rwkv7 bash ci_test.sh)`。没有 Git 元数据且未指定算子时，Python 阶段会发现并运行所有 test_*.py 脚本。显式指定 AFFECT_OPS 可限制测试范围。检查日志包含 11 个 Zoo 用例以及 `Running test for operator: rwkv7` 和 pytest 的通过数量。
