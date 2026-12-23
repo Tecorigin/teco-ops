@@ -2,10 +2,13 @@
 
 import pytest
 import torch
+
+import _bootstrap  # noqa: F401  # Support an in-place build under api/.
 import tecoops
 
 # The SDAA half-precision kernels may flush subnormal results to zero.
 FP16_MIN_NORMAL = torch.finfo(torch.float16).tiny
+
 
 def test_rwkv7_decode_state_graph():
     device = "sdaa:0"
@@ -207,3 +210,7 @@ def test_rwkv7_prefill_channel_mix_preserves_fp16_rounding():
         tecoops.rwkv7_prefill_channel_mix(x, previous, coeff, out)
         assert torch.equal(out.cpu().view(torch.int16), expected.cpu().view(torch.int16))
         assert torch.equal(previous.cpu().view(torch.int16), previous_before.view(torch.int16))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
