@@ -56,6 +56,14 @@ echo "======================================================"
 echo "run python api tests"
 cd ../python_api_test
 IFS=';' read -ra OPS_ARRAY <<< "$ops"
+# Source archives have no Git diff. Match the full Zoo run in that case.
+if [[ -z "$ops" && ( "${AFFECT_OPS:-}" == all || ! -e ../.git ) ]]; then
+    for script in test_*.py; do
+        [[ -f "$script" ]] || continue
+        op=${script#test_}
+        OPS_ARRAY+=("${op%.py}")
+    done
+fi
 for op in "${OPS_ARRAY[@]}"; do
     if [ -f "test_${op}.py" ]; then
         echo "Running test for operator: ${op}"
