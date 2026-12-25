@@ -93,6 +93,45 @@ tecoopsStatus_t tecoopsSetStream(tecoopsHandle_t handle, sdaaStream_t stream);
 tecoopsStatus_t tecoopsGetStream(tecoopsHandle_t handle, sdaaStream_t *stream);
 const char *tecoopsGetErrorString(tecoopsStatus_t status);
 
+// RWKV7 uses head width 64. Forward tensors and recurrent matrices are FP32.
+// Decode activations and coefficients are FP16, and recurrent matrices are FP32.
+// All buffers are contiguous device allocations. Decode updates cache in place.
+// For the mix operators, next_shift may alias the previous token buffer.
+tecoopsStatus_t tecoopsRwkv7Forward(
+    tecoopsHandle_t handle, const void*input, const void*initial, void*output, void*final, int steps, int heads);
+
+tecoopsStatus_t tecoopsRwkv7Decode(
+    tecoopsHandle_t handle, const void*r, const void*decay, const void*k, const void*v, const void*kk, const void*a, void*cache, void*output, int heads);
+
+tecoopsStatus_t tecoopsRwkv7DecodeMix(
+    tecoopsHandle_t handle, const void*current, const void*previous, const void*weights, void*dest, int channels, void*next_shift);
+
+// Mix the first token with previous, and each later token with its predecessor.
+// Weights are [6, C], current is [T, C], previous is [C], and dest is [6, T, C].
+tecoopsStatus_t tecoopsRwkv7PrefillMix(
+    tecoopsHandle_t handle, const void* current, const void* previous,
+    const void* weights, void* dest, int steps, int channels);
+
+// Single Channel Mix branch. Weights and previous are [C], current and dest are [T, C].
+tecoopsStatus_t tecoopsRwkv7PrefillChannelMix(
+    tecoopsHandle_t handle, const void* current, const void* previous,
+    const void* weights, void* dest, int steps, int channels);
+
+tecoopsStatus_t tecoopsRwkv7AdjustKv(
+    tecoopsHandle_t handle, const void*k, const void*v, const void*a, const void*ka, const void*first, const void*gate, void*out_k, void*out_v, int channels);
+
+tecoopsStatus_t tecoopsRwkv7PrepareKv(
+    tecoopsHandle_t handle, const void*k, const void*v, const void*a, const void*ka, const void*first, const void*gate, const void*kk_weight, void*out_k, void*out_v, void*out_kk, int heads);
+
+tecoopsStatus_t tecoopsRwkv7TimeMixOutput(
+    tecoopsHandle_t handle, const void*wkv, const void*r, const void*k, const void*v, const void*rk, const void*gain, const void*weight, const void*bias, void*output, float eps, int heads);
+
+tecoopsStatus_t tecoopsRwkv7FfnPointwise(
+    tecoopsHandle_t handle, const void*input, const void*old, const void*coeff, void*output, int channels, int mix, void*next_shift);
+
+tecoopsStatus_t tecoopsRwkv7GateOutputs(
+    tecoopsHandle_t handle, const void*w, const void*a, const void*v, const void*w0, const void*a0, const void*v0, void*decay, void*alpha, void*gate, int channels);
+
 tecoopsStatus_t tecoopsCreateTensorDescriptor(tecoopsTensorDescriptor_t *tensorDesc);
 
 tecoopsStatus_t tecoopsSetTensor4dDescriptor(tecoopsTensorDescriptor_t tensorDesc,

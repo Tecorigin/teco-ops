@@ -188,7 +188,7 @@ if with_torch == "ON":
         ext_modules = [
             TecoExtension(
                 name="tecoops._torch_ext",
-                sources=["api/torch_ext.cpp"],
+                sources=["api/torch_ext.cpp", "api/rwkv7.cpp"],
                 include_dirs=[
                     "teco",
                     torch_sdaa_include,

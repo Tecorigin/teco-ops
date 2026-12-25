@@ -223,8 +223,9 @@ void DeviceProfiler::deal() {
         if (name == "sdaaLaunchKernel") {
             info_.launch_time += time;
             info_.launch_count++;
-        } else if (name == "sdaaStreamSynchronize" || name == "sdaaDeviceSynchronize") {
-            // ignore
+        } else if (name == "sdaaStreamSynchronize" || name == "sdaaDeviceSynchronize" ||
+                   name == "sdaaGetLastError") {
+            // Runtime calls have no device kernel or matching cache-miss record.
         } else {
             info_.kernel_time += time;
             info_.kernel_details.push_back(
