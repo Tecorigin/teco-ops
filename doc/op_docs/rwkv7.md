@@ -165,10 +165,10 @@ assert torch.isfinite(y).all() and torch.isfinite(cache).all()
 
 ```bash
 python python_api_test/test_rwkv7.py
-python -m pytest -v python_api_test/test_rwkv7.py
+python -m unittest discover -s python_api_test -p test_rwkv7.py -v
 ```
 
-测试覆盖多步递推、连续 8 次图回放、移位状态读写、FP16 舍入、分块尾部和门控输出。
+使用 Python 标准库 unittest 执行 13 个用例，覆盖多步递推、连续 8 次图回放、移位状态读写、FP16 舍入、分块尾部和门控输出。
 
 ### C++ Zoo 与 CI
 
@@ -180,6 +180,6 @@ source env.sh
 ./build/demo --gid=0 --gtest_filter='teco_rwkv7/*' --warm_repeat=3 --perf_repeat=50
 ```
 
-在具备完整 CI 依赖的镜像中，从仓库根目录执行 `(cd tools && AFFECT_OPS=rwkv7 bash ci_test.sh)` 可定向复测。检查日志中是否包含 11 个 RWKV7 Zoo 用例、`Running test for operator: rwkv7` 和 pytest 的通过数量。
+在具备完整 CI 依赖的镜像中，从仓库根目录执行 `(cd tools && AFFECT_OPS=rwkv7 bash ci_test.sh)` 可定向复测。检查日志中是否包含 11 个 RWKV7 Zoo 用例、`Running test for operator: rwkv7` 以及 unittest 输出的 `Ran 13 tests` 和 `OK`。
 
 Python 和插件测试共用算子清单，只运行具有 `teco/interface/ops/<op>.cpp` 接口的对应脚本。默认使用 Git 识别的变更算子，也可以通过 `AFFECT_OPS` 指定。源码包没有 Git 信息且未指定算子时，C++ Zoo 仍执行全量测试，API 阶段仅检查有独立同名绑定 `api/<op>.cpp` 的算子，当前为 RWKV7。显式设置 `AFFECT_OPS=all` 才会遍历全部原生接口。AXPY 为独立 JIT 示例，需在支持 `load_inline` 的环境中单独运行。RWKV7 当前没有独立插件测试。
