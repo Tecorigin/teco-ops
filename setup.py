@@ -149,6 +149,7 @@ if with_torch == "ON":
             "cmake",
             "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=" + teco_lib_dir,
             "-DCMAKE_PREFIX_PATH=" + torch_cmake_prefix,
+            "-DPython3_EXECUTABLE=" + sys.executable,
             "-DWITH_TORCH=ON",
             "-DTORCH_SDAA_HOME=" + torch_sdaa_home,
             "-S",

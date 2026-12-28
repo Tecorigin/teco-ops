@@ -144,6 +144,7 @@ findImpl 根据形状和模式选择内核，run 在 handle 绑定的流上执�
 
 ```python
 import torch
+import torch_sdaa  # 注册 SDAA 后端
 import tecoops
 
 T, H = 3, 8
@@ -161,14 +162,17 @@ tecoops.rwkv7_decode(*args, cache, y, H)
 assert torch.isfinite(y).all() and torch.isfinite(cache).all()
 ```
 
-在仓库根目录使用已安装的 wheel 或已完成原地构建的扩展，任选以下命令执行同一组测试。
+### Python 3.11 单测
+
+使用与解释器匹配的 PyTorch、Torch-SDAA 和 tecoops 扩展。CPython 3.11 需要 `cp311` 的 wheel，不能复用 `cp312` 的二进制扩展。在仓库根目录使用已安装的 wheel 或已完成原地构建的扩展，任选以下命令执行同一组测试。
 
 ```bash
-python python_api_test/test_rwkv7.py
-python -m unittest discover -s python_api_test -p test_rwkv7.py -v
+python3.11 python_api_test/test_rwkv7.py
+python3.11 -m unittest -v python_api_test.test_rwkv7
+python3.11 -m unittest discover -s python_api_test -p test_rwkv7.py -v
 ```
 
-使用 Python 标准库 unittest 执行 13 个用例，覆盖多步递推、连续 8 次图回放、移位状态读写、FP16 舍入、分块尾部和门控输出。
+测试入口仅使用标准库 `unittest` 组织用例，无需导入 `pytest`。13 个用例覆盖多步递推、连续 8 次图回放、移位状态读写、FP16 舍入、分块尾部和门控输出。
 
 ### C++ Zoo 与 CI
 

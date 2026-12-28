@@ -28,8 +28,14 @@
 import unittest
 
 import torch
+import torch_sdaa  # noqa: F401  # Register SDAA even when backend autoload is disabled.
 
-import _bootstrap  # noqa: F401  # Support an in-place build under api/.
+# unittest imports the package from the repo root, while CI executes this file directly.
+if __package__:
+    from . import _bootstrap  # noqa: F401
+else:
+    import _bootstrap  # noqa: F401
+
 import tecoops
 
 # The SDAA half-precision kernels may flush subnormal results to zero.
