@@ -98,6 +98,16 @@ void rms_norm_torch(
 
 void weight_stream_gemv_torch(
     torch::Tensor x, torch::Tensor weight, torch::Tensor out) {
+    TORCH_CHECK(x.is_privateuseone() && weight.device() == x.device() &&
+                out.device() == x.device(),
+                "weight_stream_gemv requires all tensors on the same SDAA device");
+    TORCH_CHECK(x.scalar_type() == at::kHalf && weight.scalar_type() == at::kHalf &&
+                out.scalar_type() == at::kHalf && x.is_contiguous() &&
+                weight.is_contiguous() && out.is_contiguous(),
+                "weight_stream_gemv requires contiguous fp16 tensors");
+    TORCH_CHECK(weight.dim() == 2 && x.numel() == weight.size(1) &&
+                out.numel() == weight.size(0),
+                "weight_stream_gemv expects k inputs, [n, k] weights and n outputs");
     tecoopsHandle_t handle = getGlobalHandle();
     // Keep the launch on the caller's current SDAA stream, like rms_norm.
     tecoopsSetStream(handle, torch::sdaa::getCurrentSDAAStream());
@@ -108,8 +118,7 @@ void weight_stream_gemv_torch(
                             x.data_ptr(), weight.data_ptr(), out.data_ptr(),
                             n, k);
     // Fail-closed: do not swallow the C ABI status. The interface rejects every
-    // shape outside `n % 64 == 0 && k % 16 == 0` (and any dtype/contiguity
-    // violation) with TECOOPS_STATUS_BAD_PARAM *before* launching a kernel, so a
+    // shape outside the alignment contract before launching a kernel, so a
     // discarded status would hand the caller an untouched (uninitialised) output
     // tensor that "looks fine". See doc/op_docs/weight_stream_gemv.md.
     TORCH_CHECK(status == TECOOPS_STATUS_SUCCESS,
@@ -134,15 +143,14 @@ torch::Tensor linear_stream_torch(torch::Tensor x, torch::Tensor weight,
     const int64_t k = weight.size(1);
     const bool single_row = (x.dim() == 2 && x.size(0) == 1 && x.size(1) == k);
 
-    if (single_row && x.scalar_type() == at::kHalf &&
+    if (single_row && weight.dim() == 2 && n > 0 && k > 0 &&
+        x.is_privateuseone() && weight.device() == x.device() &&
+        x.scalar_type() == at::kHalf &&
         weight.scalar_type() == at::kHalf && x.is_contiguous() &&
         weight.is_contiguous() && (n % 64 == 0) && (k % 16 == 0)) {
         auto out = torch::empty({n}, x.options());
-        tecoopsHandle_t handle = getGlobalHandle();
-        tecoopsSetStream(handle, torch::sdaa::getCurrentSDAAStream());
-        tecoopsWeightStreamGemv(handle, x.data_ptr(), weight.data_ptr(),
-                                out.data_ptr(), static_cast<int>(n),
-                                static_cast<int>(k));
+        // Share the checked launch so a failed GEMV cannot expose an unwritten row.
+        weight_stream_gemv_torch(x, weight, out);
         auto res = out.unsqueeze(0);
         if (bias.has_value() && bias->defined()) {
             res = res + bias->to(res.scalar_type());

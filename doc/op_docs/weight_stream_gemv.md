@@ -50,7 +50,7 @@ Python 接口（`api/torch_ext.cpp` 绑定、`api/tecoops/__init__.py` 导出）
 | `tecoops.weight_stream_gemv(x, weight, out)` | 算子本体，out= 形式，直接把结果写进 `out` | `None` |
 | `tecoops.linear_stream(x, weight, bias=None)` | 模型侧 drop-in 替身（等价 `torch.nn.functional.linear`），按形状路由 | `[m, n]` 张量 |
 
-两个入口都**绑定调用方当前的 SDAA stream**（`tecoopsSetStream`），与
+两个入口在执行 GEMV 时都**绑定调用方当前的 SDAA stream**（`tecoopsSetStream`），与
 `rms_norm` 等既有算子一致，不做隐式同步。
 
 `linear_stream` 的路由规则（判据写在 `api/torch_ext.cpp` 的
@@ -58,8 +58,8 @@ Python 接口（`api/torch_ext.cpp` 绑定、`api/tecoops/__init__.py` 导出）
 
 | 条件 | 路由 |
 |---|---|
-| `x.dim() == 2 && x.size(0) == 1 && x.size(1) == k && x.dtype == half && weight.dtype == half && x.is_contiguous() && weight.is_contiguous() && n % 64 == 0 && k % 16 == 0` | 走 GEMV kernel（快路径） |
-| 其余全部（prefill 的 M>1、profile 期形状、`n % 64 != 0`、`k % 16 != 0`、非 half、非连续） | 走厂商 GEMM（`torch::linear`） |
+| 同一 SDAA 设备上的二维输入和权重，n、k 均为正，且 `x.dim() == 2 && x.size(0) == 1 && x.size(1) == k && x.dtype == half && weight.dtype == half && x.is_contiguous() && weight.is_contiguous() && n % 64 == 0 && k % 16 == 0` | 走 GEMV kernel（快路径） |
+| 其余情况（包括 CPU 张量、prefill 的 M>1、profile 期形状、`n % 64 != 0`、`k % 16 != 0`、非 half、非连续） | 调用 PyTorch（`torch::linear`） |
 
 选择放在 C++ 的**单个不透明算子**里而不是 Python 的 `if`：Python 层的分支会被
 Dynamo trace 进计算图，profile 期（`M = max_num_batched_tokens`）跟踪到哪一支，
@@ -111,11 +111,10 @@ fp16，再以 **fp16 加法** 加上 bias」，而 Python 参考口径是「bias
 n % 64 == 0  &&  k % 16 == 0
 ```
 
-契约由实现、`linear_stream` 快路径判据、zoo 的 `paramCheck`、以及 python 测试
-**四处的同一判据**共同表达；违反时接口 **fail-closed**（返回
-`TECOOPS_STATUS_BAD_PARAM`，不写输出），不会退化成「静默算错」。Python 绑定
-不检查返回码、也不抛异常，因此调用方观察到的是「输出未被写入」，测试正是以
-「输出仍是调用前填的 NaN 哨兵」来断言这一点的。
+直接调用 GEMV 时，C 接口拒绝不满足对齐要求的形状，返回
+TECOOPS_STATUS_BAD_PARAM 并保持输出不变。Python 绑定先校验设备、类型、连续性和
+元素数量。两个入口共用同一处 GEMV 调用，返回码非成功时均抛出 RuntimeError。
+linear_stream 在派发前对不符合快路径条件的输入走 torch::linear 回退。
 
 **`n % 64` 的由来**（不是拍出来的数字）：kernel 用 `SplitMode::R1C32_CR` 把
 `n` 行按 32 个 SPE 连续切分，每个 SPE 得到 `my_rows = n / 32` 行，并在结尾用
@@ -137,7 +136,7 @@ n % 64 == 0  &&  k % 16 == 0
 **形状 → 实现 对照表**（`linear_stream` 单行快速自检；`weight_stream_gemv` 本体
 不判 M，直接由接口契约判 `n/k`）：
 
-| 条件（M=1、fp16、连续为前提） | 实现 | 说明 |
+| 条件（同一 SDAA 设备、M=1、n/k 为正、fp16、连续为前提） | 实现 | 说明 |
 | --- | --- | --- |
 | `n % 64 == 0 && k % 16 == 0` | **GEMV 快路径**（`teco_slave_weight_stream_gemv`） | 契约与快路径判据同名（见上） |
 | 其余（`M>1` prefill、`n % 64 != 0`、`k % 16 != 0`、非 fp16、非连续） | **厂商 GEMM 回退**（`torch::linear`） | 数值走 GEMM 自身路径，`round_exact` 通常为 1.0 |

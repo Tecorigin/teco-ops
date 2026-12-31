@@ -255,6 +255,27 @@ def check_binding():
     return ok
 
 
+def check_cpu_routing():
+    # This aligned single row used to reach the device kernel even on CPU.
+    x = torch.ones(1, 16, dtype=torch.half)
+    weight = torch.ones(64, 16, dtype=torch.half)
+    bias = torch.arange(64, dtype=torch.half)
+    for b in (None, bias):
+        got = tecoops.linear_stream(x, weight, b)
+        expected = torch.nn.functional.linear(x, weight, b)
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+    out = torch.full((64,), 7.0, dtype=torch.half)
+    try:
+        tecoops.weight_stream_gemv(x[0], weight, out)
+    except RuntimeError as exc:
+        assert "same SDAA device" in str(exc), str(exc)
+    else:
+        raise AssertionError("CPU tensors reached the SDAA GEMV")
+    assert torch.all(out == 7.0)
+    print("  CPU linear fallback and direct GEMV rejection PASSED")
+
+
 def check_cpu_oracle():
     """Oracle self-check: the two references must agree far below one fp16 ulp."""
     print("=" * 72)
@@ -530,6 +551,7 @@ def main():
                 for entry in item["provenance"])), flush=True)
 
     ok = check_binding()
+    check_cpu_routing()
     ok = check_cpu_oracle() and ok
 
     if args.cpu_only:
