@@ -261,6 +261,8 @@ tecoops.flash_attn_varlen_func(
 - 该变更只影响“长度从哪里读”，不改变 mask 语义、分页寻址或输出 dtype；`cu_seqlens_q`
   仍表示累计长度（`[batch+1]`），`seqused_k` 仍表示每 batch 实际 KV 长度（`[batch]`）。
 - 依赖旧“主机端读取”行为的第三方调用方需要自行把长度张量搬到设备端后再调用。
+- 设备端差分的两个输入是视图，结果需要 batch_size 个 int32 元素的临时存储。
+  使用固定地址的图捕获时，需确认运行时能在捕获和重放期间管理这块临时存储。
 - **`cu_seqlens_q` 必须单调不减**：绑定层用相邻元素差分得到每 batch 的 query 长度
   （`q_seq_lens[b] = cu_seqlens_q[b + 1] - cu_seqlens_q[b]`），因此 `cu_seqlens_q[0]` 必须为 0、
   且序列长度不能为负；非单调输入会派生出负长度，kernel 侧不保证行为（当前不做额外的主机侧
