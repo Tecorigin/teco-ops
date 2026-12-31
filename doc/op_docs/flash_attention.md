@@ -89,6 +89,8 @@ tecoops.flash_attn_varlen_func(
 
 `tecoopsFlashAttentionWithScale` 在原 C 接口 `max_block_num` 后新增 `float softmax_scale`，其余参数和布局一致。
 原 `tecoopsFlashAttention` 符号及默认 `1/sqrt(head_size)` 语义保持不变。
+默认路径使用 FP32 平方根和 FP32 除法。旧路径也使用单精度平方根，但在双精度下
+做除法再转回 FP32。公式相同，调用方不应依赖不同实现或编译选项下的逐位一致性。
 Python `flash_attn_varlen_func` 的已有 `softmax_scale` 参数现在传到 kernel，有限零值和负值也按公式计算；非有限值拒绝执行。
 `softmax_scale=0` 会使所有有效 QK 分数变为 0，因此 softmax 在当前 query 可见的 KV 项上得到均匀 attention 权重；
 `softmax_scale=1` 则使用未缩放的 QK 内积作为分数。
