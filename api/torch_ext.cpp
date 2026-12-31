@@ -126,7 +126,8 @@ void flash_attn_varlen_func_torch(
                 "flash_attn_varlen_func: cu_seqlens_q must reside on the same "
                 "device as q (", q.device(), "), got ", cu_seqlens_q.device());
 
-    // 原本每次调用 1 次 D2H 同步；现改为设备侧相邻差分，与 #36 的绑定层做法一致；plugin 侧的同类同步依赖 #39 的 tecoopsFlashAttentionCuSeqlensQ 入口，后续跟进。
+    // Subtract adjacent offsets on the device to avoid a host round trip.
+    // The plugin has its own input conversion and does not call this binding.
     auto q_lens = (cu_seqlens_q.slice(0, 1, batch_size + 1) - cu_seqlens_q.slice(0, 0, batch_size)).to(torch::kInt32).contiguous();
 
     // The kernel writes every [total_q, num_heads, head_size] output element.
