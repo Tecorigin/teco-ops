@@ -25,13 +25,18 @@
 # OF SUCH DAMAGE.
 """Smoke test: the python bindings launch on the caller's current SDAA stream.
 
+Run from the repository root with an installed SDAA build:
+    python python_api_test/test_stream_binding.py
+
 Scope note: this is a *smoke* test, not a race detector.  It checks that
 
   1. running the delivered bindings inside a non-default torch.sdaa.Stream
      context yields bit-identical results to running them on the default
      stream (same inputs, same kernels), and
   2. a producer that runs on the non-default stream is correctly consumed by a
-     bound operator on that same stream, with a CPU reference for the value.
+     bound operator on that same stream, with a CPU reference for the value,
+  3. mixed-batch attention and stateful convolution on a non-default stream
+     match their existing CPU references.
 
 A binding that silently used the handle's default stream can pass (1) on an
 idle queue (the two streams do not overlap there); only a genuinely concurrent
@@ -153,6 +158,20 @@ def test_non_default_stream_parity():
     return ok
 
 
+def test_non_default_stream_references():
+    """Exercise the metadata and state updates with the operator test oracles."""
+    import test_causal_conv1d
+    import test_flash_attention
+
+    _require_stream_api()
+    stream = torch.sdaa.Stream()
+    with torch.sdaa.stream(stream):
+        attention_ok = test_flash_attention.test_multi_batch()
+        conv_ok = test_causal_conv1d.test_causal_conv1d()
+    stream.synchronize()
+    return attention_ok and conv_ok
+
+
 def test_producer_consumer_same_stream():
     """Producer on the non-default stream, bound operator consuming on the same stream."""
     print("=" * 60)
@@ -186,8 +205,9 @@ def test_producer_consumer_same_stream():
 if __name__ == "__main__":
     p1 = test_non_default_stream_parity()
     p2 = test_producer_consumer_same_stream()
+    p3 = test_non_default_stream_references()
     print()
-    if p1 and p2:
+    if p1 and p2 and p3:
         print("ALL PASSED")
     else:
         print("SOME FAILED")
