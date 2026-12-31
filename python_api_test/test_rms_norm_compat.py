@@ -704,6 +704,34 @@ def check_contract_rejection():
     w_dev = w.to("sdaa")
     rstd_dev = rstd.reshape(-1).contiguous().to("sdaa")
 
+    for bad_weight, bad_rstd, reason in (
+        (w_dev.float(), rstd_dev, "weight"),
+        (w_dev, rstd_dev.half(), "rstd"),
+        (w, rstd_dev, "weight"),
+    ):
+        out = torch.full_like(x_dev, 7)
+        try:
+            tecoops.rms_norm_compat(x_dev, bad_weight, bad_rstd, None, out, None)
+        except RuntimeError as exc:
+            assert reason in str(exc), str(exc)
+        else:
+            raise AssertionError(f"invalid {reason} was accepted")
+        assert (out.cpu() == 7).all()
+
+    for width, add in ((17216, False), (10944, True)):
+        data = torch.zeros(rows, width, device="sdaa", dtype=torch.half)
+        out = torch.full_like(data, 7)
+        ro = out.clone() if add else None
+        try:
+            tecoops.rms_norm_compat(data, data[0], rstd_dev, data if add else None, out, ro)
+        except RuntimeError as exc:
+            assert "rms_norm_compat failed with status" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"SPM overflow accepted for D={width}, add={add}")
+        assert (out.cpu() == 7).all()
+        if add:
+            assert (ro.cpu() == 7).all()
+
     # 7a. residual without residual_out: the documented BAD_PARAM guard
     #     (residual != nullptr && residual_out == nullptr) must keep the operator
     #     from computing anything.

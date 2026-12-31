@@ -55,6 +55,11 @@ static tecoopsStatus_t checkRmsNormCompatInput(tecoopsHandle_t handle,
     if (num_tokens <= 0 || hidden_size <= 0) {
         return TECOOPS_STATUS_BAD_PARAM;
     }
+    // The plain and residual kernels reserve 7 and 11 fp16 rows respectively.
+    const int segments = residual == nullptr ? 7 : 11;
+    if (hidden_size > 235 * 1024 / segments / 2) {
+        return TECOOPS_STATUS_BAD_PARAM;
+    }
     return TECOOPS_STATUS_SUCCESS;
 }
 

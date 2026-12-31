@@ -33,6 +33,11 @@ Gemma-4 推理链（`vllm.ir.ops.rms_norm` / `RMSNorm.forward_static`）在 FP16
 
 ## 形状 / dtype 约束
 
+- Python 入口检查所有张量在同一 SDAA 设备、连续且类型正确。C 接口返回非成功状态时
+  Python 抛出 RuntimeError。
+- 普通与残差路径分别分配 7 和 11 行 FP16 SPM。若总量超过 235 KiB，C 接口在启动
+  kernel 前返回 TECOOPS_STATUS_BAD_PARAM。
+
 - `input`、`residual`、`output`、`residual_out`：FP16，`[N, D]`，连续。
 - `weight`：FP16，`[D]`。
 - `rstd`：**FP32**，`[N]`（不是 FP16；kernel 按 `const float *` 读取）。

@@ -100,6 +100,27 @@ void rms_norm_compat_torch(
     torch::Tensor input, torch::Tensor weight, torch::Tensor rstd,
     c10::optional<torch::Tensor> residual,
     torch::Tensor output, c10::optional<torch::Tensor> residual_out) {
+    TORCH_CHECK(input.is_privateuseone() && input.dim() == 2,
+                "rms_norm_compat requires a 2-D SDAA input");
+    auto check_tensor = [&](const torch::Tensor &t, at::ScalarType dtype, const char *name) {
+        TORCH_CHECK(t.device() == input.device() && t.scalar_type() == dtype &&
+                    t.is_contiguous(), "rms_norm_compat: expected contiguous ", name,
+                    " with dtype ", dtype, " on ", input.device());
+    };
+    check_tensor(input, at::kHalf, "input");
+    check_tensor(weight, at::kHalf, "weight");
+    check_tensor(output, at::kHalf, "output");
+    check_tensor(rstd, at::kFloat, "rstd");
+    TORCH_CHECK(weight.numel() == input.size(1) && rstd.numel() == input.size(0) &&
+                output.sizes() == input.sizes(), "rms_norm_compat: incompatible shapes");
+    TORCH_CHECK(residual.has_value() == residual_out.has_value(),
+                "rms_norm_compat: residual and residual_out must be supplied together");
+    if (residual.has_value()) {
+        check_tensor(*residual, at::kHalf, "residual");
+        check_tensor(*residual_out, at::kHalf, "residual_out");
+        TORCH_CHECK(residual->sizes() == input.sizes() && residual_out->sizes() == input.sizes(),
+                    "rms_norm_compat: residual shapes must match input");
+    }
     tecoopsHandle_t handle = getGlobalHandle();
     // Keep the operator on the caller's current SDAA stream so the epilogue stays
     // ordered after the reference statistics kernels that produced `rstd`.
@@ -110,10 +131,13 @@ void rms_norm_compat_torch(
     const void *residual_ptr = residual.has_value() ? residual.value().data_ptr() : nullptr;
     void *res_out_ptr = residual_out.has_value() ? residual_out.value().data_ptr() : nullptr;
 
-    tecoopsRmsNormCompat(handle,
+    const auto status = tecoopsRmsNormCompat(handle,
                          input.data_ptr(), weight.data_ptr(), rstd.data_ptr(),
                          residual_ptr, output.data_ptr(), res_out_ptr,
                          num_tokens, hidden_size);
+    TORCH_CHECK(status == TECOOPS_STATUS_SUCCESS,
+                "rms_norm_compat failed with status ", static_cast<int>(status),
+                " (", tecoopsGetErrorString(status), ")");
 }
 
 void flash_attn_varlen_func_torch(
