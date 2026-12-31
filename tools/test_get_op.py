@@ -244,6 +244,18 @@ class CollectOpsTest(unittest.TestCase):
 
 
 class MainBehaviourTest(unittest.TestCase):
+    def test_paths_from_ci_working_directory(self):
+        previous = os.getcwd()
+        try:
+            os.chdir(_HERE)
+            rc, out = _capture_main(['--paths',
+                                     'teco/ual/kernel/zzz_flash_attention_d128/x.scpp '
+                                     'teco/ual/kernel/z_reshape_and_cache_dma/x.scpp'])
+        finally:
+            os.chdir(previous)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), 'flash_attention;reshape_and_cache')
+
     def test_paths_mode_prints_sorted_ops(self):
         rc, out = _capture_main(['--paths',
                                  'teco/ual/kernel/zzz_flash_attention_d128/x.scpp '

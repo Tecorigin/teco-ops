@@ -55,7 +55,9 @@ def normalize_token(token):
 def load_public_ops():
     """Public operator names = ``teco/interface/ops/<op>.cpp`` basenames."""
     ops = set()
-    for path in glob.glob(os.path.join('teco', 'interface', 'ops', '*.cpp')):
+    # ci_test.sh invokes this script from tools/, not the repository root.
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for path in glob.glob(os.path.join(root, 'teco', 'interface', 'ops', '*.cpp')):
         opname = os.path.basename(path)[:-len('.cpp')]
         if not is_common_file(opname):
             ops.add(opname)
