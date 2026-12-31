@@ -31,16 +31,6 @@ popd
 
 ops=$(python ./get_op.py)
 
-# get_op.py prints an empty result for AFFECT_OPS=all, which makes every later
-# per-operator loop a silent no-op; say so explicitly so nobody mistakes the
-# empty python/plugin stages for a failure.
-if [ -z "$ops" ]; then
-    echo "======================================================"
-    echo "AFFECT_OPS=all (or no affected operator): python api and plugin test stages are skipped"
-    echo "(get_op.py resolved an empty operator list; the C++ kernel stage above still ran fully)"
-    echo "======================================================"
-fi
-
 FAILED_STEP="运行 teco kernel 测试"
 echo "======================================================"
 echo "run teco kernel"
@@ -142,27 +132,41 @@ FAILED_STEP="运行 python api 测试"
 echo "======================================================"
 echo "run python api tests"
 cd ../python_api_test
-IFS=';' read -ra OPS_ARRAY <<< "$ops"
-for op in "${OPS_ARRAY[@]}"; do
-    if [ -f "test_${op}.py" ]; then
+# Use the same native operators for Python and plugin tests. Standalone JIT
+# examples (e.g. axpy) have no tecoops interface and are excluded.
+IFS=';' read -ra candidates <<< "$ops"
+if [[ "${AFFECT_OPS:-}" == all ]]; then
+    candidates=(../teco/interface/ops/*.cpp)
+elif [[ -z "$ops" && ! -e ../.git ]]; then
+    # Archives lack a diff. Smoke-test only dedicated api/<op>.cpp bindings.
+    candidates=(../api/*.cpp)
+fi
+plugin_ops=()
+for candidate in "${candidates[@]}"; do
+    op=${candidate##*/}
+    op=${op%.cpp}
+    [[ -f "../teco/interface/ops/${op}.cpp" ]] || continue
+    if [[ -f "test_${op}.py" ]]; then
         echo "Running test for operator: ${op}"
         run_gated_test "python" "test_${op}.py" "python__${op}.log"
+    fi
+    if [[ -f "../plugin_test/test_plugin_${op}.py" ]]; then
+        plugin_ops+=("${op}")
     fi
 done
 
 FAILED_STEP="运行 plugin api 测试"
 echo "======================================================"
 echo "run plugin api tests"
-export LD_LIBRARY_PATH=$(python -c "import tvm; import os; print(os.path.dirname(tvm.__file__))" | tail -n 1):${LD_LIBRARY_PATH}
-export LD_LIBRARY_PATH=$(realpath ../api/tecoops):${LD_LIBRARY_PATH}
-cd ../plugin_test
-IFS=';' read -ra OPS_ARRAY <<< "$ops"
-for op in "${OPS_ARRAY[@]}"; do
-    if [ -f "test_plugin_${op}.py" ]; then
+if (( ${#plugin_ops[@]} )); then
+    tvm_dir=$(set -o pipefail; python -c "import tvm, os; print(os.path.dirname(tvm.__file__))" | tail -n 1)
+    export LD_LIBRARY_PATH="$(realpath ../api/tecoops):${tvm_dir}:${LD_LIBRARY_PATH}"
+    cd ../plugin_test
+    for op in "${plugin_ops[@]}"; do
         echo "Running plugin test for operator: ${op}"
         run_gated_test "plugin" "test_plugin_${op}.py" "plugin__${op}.log"
-    fi
-done
+    done
+fi
 
 FAILED_STEP="python/plugin 测试"
 ci_report
