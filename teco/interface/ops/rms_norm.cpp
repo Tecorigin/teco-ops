@@ -66,6 +66,12 @@ static tecoopsStatus_t checkRmsNormInput(tecoopsHandle_t handle,
     if (hidden_size % 2 != 0) {
         return TECOOPS_STATUS_BAD_PARAM;
     }
+    // The fp16 kernel pads every SPM segment to a 64-byte boundary.
+    const int segments = residual == nullptr ? 7 : 11;
+    const int max_hidden = (235 * 1024 / segments / 64) * 32;
+    if (hidden_size > max_hidden) {
+        return TECOOPS_STATUS_BAD_PARAM;
+    }
     return TECOOPS_STATUS_SUCCESS;
 }
 

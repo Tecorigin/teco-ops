@@ -243,6 +243,9 @@ DMA 提交；当前 DMA head 的官方 CI/完整 wheel、官方模型环境和�
 
 ## Hidden-size contract
 
+- **SPM 上限**：每段按 64 字节向上对齐。普通路径占 7 段，带残差路径占 11 段，
+  在 235 KiB 内分别要求 D ≤ 17184 和 D ≤ 10912。超限时在启动前返回
+  TECOOPS_STATUS_BAD_PARAM，Python 抛出 RuntimeError。
 - **支持**：`hidden_size % 2 == 0`（含非 32 倍数，如 514/520，靠 kernel 内 64B SPM 段步长吸收 padding）；
 - **拒绝**：`hidden_size % 2 != 0` → `TECOOPS_STATUS_BAD_PARAM` / Python `RuntimeError`（DMA 4B 粒度）；
 - **实测表**：D=513/515 设备报 ILLEGAL_ADDRESS 崩溃（修复前）、D=514/516/520 通过（修复后）。

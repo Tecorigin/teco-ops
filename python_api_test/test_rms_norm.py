@@ -193,6 +193,24 @@ def test_rms_norm_non_default_stream():
     return passed
 
 
+def test_spm_limit():
+    # First even widths that need an extra 64-byte segment in each path.
+    for hidden, add in ((17186, False), (10914, True)):
+        x = torch.zeros(1, hidden, device="sdaa", dtype=torch.half)
+        w = torch.ones_like(x[0])
+        out = torch.full_like(x, 7)
+        residual_out = out.clone() if add else None
+        try:
+            tecoops.rms_norm(x, w, x if add else None, out, residual_out, 1e-5)
+        except RuntimeError as exc:
+            assert "rms_norm failed with status" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"SPM overflow accepted for D={hidden}, add={add}")
+        assert (out.cpu() == 7).all()
+        if add:
+            assert (residual_out.cpu() == 7).all()
+
+
 def test_negative_odd_hidden():
     """负例测试：奇数 hidden_size 必须被拒绝并抛出 RuntimeError"""
     print("=" * 60)
@@ -261,5 +279,6 @@ if __name__ == "__main__":
     r2 = test_rms_norm_add()
     r3 = test_rms_norm_non_default_stream()
     r4 = test_negative_odd_hidden()
+    test_spm_limit()
     print()
     print("ALL PASSED" if (r1 and r2 and r3 and r4) else "SOME FAILED")
