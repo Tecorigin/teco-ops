@@ -51,12 +51,20 @@ struct FlashAttentionType {
 static const FlashAttentionType::PImplType FlashAttentionAlgos[] = {
     /* 00 */
     teco_slave_flash_attention_half,
+    /* 01 */
+    teco_slave_flash_attention_half_d256,
+    /* 02 */
+    teco_slave_flash_attention_half_d512,
 };
 
 // array of strings describied the names of reduce variance operator algorithm
 static const char *FlashAttentionAlgosDiscription[] = {
     /* 00 */
     "teco_slave_flash_attention_half",
+    /* 01 */
+    "teco_slave_flash_attention_half_d256",
+    /* 02 */
+    "teco_slave_flash_attention_half_d512",
 };
 struct FlashAttentionOp : public BaseOp<FlashAttentionOp, FlashAttentionType> {
  public:
@@ -72,8 +80,12 @@ struct FlashAttentionOp : public BaseOp<FlashAttentionOp, FlashAttentionType> {
 
     Status findImpl(const PatchType *args) {
         int index = findFlashAttentionBranch(args);
-        if (index == -1) {
-            ERROR("flash_attention branch is not exit!");
+        constexpr int count = sizeof(FlashAttentionAlgos) / sizeof(FlashAttentionAlgos[0]);
+        static_assert(count == sizeof(FlashAttentionAlgosDiscription) /
+                               sizeof(FlashAttentionAlgosDiscription[0]),
+                      "flash_attention algorithm and name tables must match");
+        if (index < 0 || index >= count) {
+            ERROR("invalid flash_attention branch index %d", index);
             return Status::NOT_IMPLEMENTED;
         }
         setInstance(FlashAttentionAlgos[index], FlashAttentionAlgosDiscription[index]);
