@@ -214,6 +214,10 @@ plugin 输入名/impl，`cu_seqlens_q` 契约对既有图集成保持不变）�
 
 ### D256/D512 SPM 预算与范围
 
+合并派发逻辑时，先选择 D256 和 D512 专用分支，再检查 ALGO0 的 SPM 预算。
+BM128 的预算公式只适用于对应的 ALGO0 实现，不能用它拒绝 BM64 或 BM32 分支。
+索引不在算法表范围内时，findImpl 在查表前返回 NOT_IMPLEMENTED。
+
 当 `size_per_head == 256` 时，外层按 head size 内部选择算法索引 1（BM=64）；
 当 `size_per_head == 512` 时，内部选择算法索引 2（BM=32）。当前 C/Python 接口没有公开算法选择参数，
 调用方不能为 D256/D512 请求 BM128。三个入口共享同一模板实现；
