@@ -163,6 +163,26 @@ def check_reshape_and_cache_config(name, hidden, q_heads, kv_heads, head_dim,
     return key_ok and val_ok
 
 
+def test_reject_invalid_metadata():
+    key = torch.zeros(2, 4, 128, dtype=torch.half, device="sdaa")
+    cache = torch.full((1, 4, 16, 128), 7, dtype=torch.half, device="sdaa")
+    other = cache.clone()
+    slots = torch.arange(2, dtype=torch.int64, device="sdaa")
+    for value, mapping, reason in (
+        (key, slots[:1], "slot_mapping"),
+        (key, slots.int(), "slot_mapping"),
+        (key.float(), slots, "fp16"),
+        (key, slots.cpu(), "same SDAA device"),
+    ):
+        try:
+            tecoops.reshape_and_cache(key, value, mapping, cache, other)
+        except RuntimeError as exc:
+            assert reason in str(exc), str(exc)
+        else:
+            raise AssertionError(f"expected rejection for {reason}")
+        assert (cache.cpu() == 7).all() and (other.cpu() == 7).all()
+
+
 def test_reshape_and_cache():
     print("=" * 60)
     print("Test: reshape_and_cache (SDAA vs CPU reference)")
@@ -182,6 +202,7 @@ def test_reshape_and_cache():
 # ========== 主入口 ==========
 
 if __name__ == "__main__":
+    test_reject_invalid_metadata()
     test_reshape_and_cache()
     print("=" * 60)
     print("ALL TESTS PASSED")

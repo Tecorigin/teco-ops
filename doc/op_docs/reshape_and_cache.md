@@ -32,6 +32,10 @@
 > **PyTorch ABI 说明**：设备 kernel 根据逻辑 shape 计算连续 byte offset，接口不接收
 > PyTorch stride。PyTorch 绑定会在调用边界将 `key`/`value` 这两个只读输入物化为
 > contiguous layout，以兼容 vLLM 的非连续 fused-QKV view；cache 输出仍直接原地写入。
+> 连续输入不分配副本。每个非连续输入会临时占用一份同形状的 FP16 存储，二者均非连续时
+> 峰值额外占用最多为 4 × num_tokens × num_kv_heads × head_size 字节（不含分配器开销）。
+> 输入和连续的 cache 均须为 FP16，slot_mapping 须为每个 token 一个元素的连续 int64 向量。
+> 所有张量须在同一 SDAA 设备上，绑定在写入前检查这些条件。
 
 ## 功能实现
 

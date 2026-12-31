@@ -62,6 +62,22 @@ void reshape_and_cache_torch(
     torch::Tensor key, torch::Tensor value,
     torch::Tensor slot_mapping,
     torch::Tensor key_cache, torch::Tensor value_cache) {
+    TORCH_CHECK(key.is_privateuseone() && value.device() == key.device() &&
+                key_cache.device() == key.device() && value_cache.device() == key.device() &&
+                slot_mapping.device() == key.device(),
+                "reshape_and_cache requires all tensors on the same SDAA device");
+    TORCH_CHECK(key.scalar_type() == at::kHalf && value.scalar_type() == at::kHalf &&
+                key_cache.scalar_type() == at::kHalf && value_cache.scalar_type() == at::kHalf,
+                "reshape_and_cache requires fp16 inputs and caches");
+    TORCH_CHECK(key.dim() == 3 && key.sizes() == value.sizes(),
+                "key and value must have the same [tokens, heads, head_size] shape");
+    TORCH_CHECK(slot_mapping.scalar_type() == at::kLong && slot_mapping.is_contiguous() &&
+                slot_mapping.dim() == 1 && slot_mapping.size(0) == key.size(0),
+                "slot_mapping must be a contiguous int64 vector with one slot per token");
+    TORCH_CHECK(key_cache.dim() == 4 && key_cache.sizes() == value_cache.sizes() &&
+                key_cache.size(1) == key.size(1) && key_cache.size(3) == key.size(2) &&
+                key_cache.is_contiguous() && value_cache.is_contiguous(),
+                "expected contiguous caches shaped [blocks, heads, block_size, head_size]");
     tecoopsHandle_t handle = getGlobalHandle();
     // The device ABI derives byte offsets from the logical shape and does not
     // receive PyTorch stride metadata. vLLM can pass a non-contiguous fused
