@@ -12,6 +12,17 @@ Plugin 算子的工作流程如下：
 
 编译产物为 `libteco_ops_plugin.so`（算子核心库）和 `libTecoInferPlugin.so`（Plugin 算子库，链接 `libteco_ops_plugin.so`），与普通算子库 `libteco_ops.so` 分离构建。
 
+## FlashAttention 旧图升级（ONNX 节点 version=1）
+
+本分支的第五个输入是每条序列的 query 长度 q_seq_lens，类型为 int32，形状为 [batch]。
+旧图的 cu_seqlens_q 保存累计偏移，形状为 [batch+1]。节点版本号本身无法区分这两种输入。
+
+1. 在导出端将相邻偏移相减。例如累计偏移 [0, 1, 33] 对应长度 [1, 32]。
+2. 将第五个输入改名为 q_seq_lens 并改为 [batch]，重新导出图并重建推理引擎。
+3. 用混合 decode 和 prefill 的样例核对输出。已提供逐序列长度的调用方无需再次差分。
+
+此变更仅适用于插件入口。Python 绑定仍接收累计偏移。
+
 ## 环境要求
 
 **必需依赖：**

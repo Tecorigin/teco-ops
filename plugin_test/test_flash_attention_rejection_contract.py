@@ -76,8 +76,9 @@ class RejectionContractTest(unittest.TestCase):
             assert_sdk_rejected(ctx, "unsupported")
 
     def test_direct_c_api_requires_status_and_untouched_sentinel(self):
-        with tempfile.NamedTemporaryFile() as core:
-            path = Path(core.name)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core.so"
+            path.touch()
             with patch("flash_attention_c_api.run_flash", return_value=(6, np.full(8, 7.0))) as run:
                 check_unsupported(path)
                 self.assertEqual(run.call_count, 2)

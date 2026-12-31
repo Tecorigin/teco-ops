@@ -38,7 +38,7 @@ from pathlib import Path
 import numpy as np
 
 
-def run_flash(core, arrays, scale=None, cumulative=False, gid=0):
+def run_flash(core, arrays, gid=0):
     """Call the mapped C implementation with device allocations and a sentinel."""
     rt = C.CDLL('/opt/tecoai/lib64/libsdaart.so', mode=C.RTLD_GLOBAL)
     lib = C.CDLL(str(Path(core).resolve()), mode=C.RTLD_GLOBAL)
@@ -73,13 +73,10 @@ def run_flash(core, arrays, scale=None, cumulative=False, gid=0):
             dims = (C.c_int * x.ndim)(*x.shape)
             checked(lib.tecoopsSetTensorNdDescriptor(d, 4 if x.dtype == np.int32 else 1,
                                                      x.ndim, dims, None))
-        suffix = ('CuSeqlensQ' if cumulative else '') + ('WithScale' if scale is not None else '')
-        fn = getattr(lib, 'tecoopsFlashAttention' + suffix)
-        fn.argtypes = [ptr, C.c_int, C.c_int, C.c_int] + ([C.c_float] if scale is not None else []) + [ptr] * 13
-        qlens = np.diff(host[4]) if cumulative else host[4]
-        args = [handle, int(max(qlens)), int(max(host[5])), int(host[1].shape[0])]
-        if scale is not None:
-            args.append(float(scale))
+        fn = lib.tecoopsFlashAttention
+        fn.argtypes = [ptr, C.c_int, C.c_int, C.c_int] + [ptr] * 13
+        # This plugin passes one query length per sequence, not offsets.
+        args = [handle, int(max(host[4])), int(max(host[5])), int(host[1].shape[0])]
         args += [allocations[4], allocations[5], descriptors[0], allocations[3],
                  descriptors[1], allocations[0], descriptors[2], allocations[1],
                  descriptors[3], allocations[2], descriptors[4], allocations[6], None]
