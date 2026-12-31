@@ -1,0 +1,741 @@
+// BSD 3- Clause License Copyright (c) 2024, Tecorigin Co., Ltd. All rights
+// reserved.
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+// Redistributions of source code must retain the above copyright notice,
+// this list of conditions and the following disclaimer.
+// Redistributions in binary form must reproduce the above copyright notice,
+// this list of conditions and the following disclaimer in the documentation
+// and/or other materials provided with the distribution.
+// Neither the name of the copyright holder nor the names of its contributors
+// may be used to endorse or promote products derived from this software
+// without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION)
+// HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+// STRICT LIABILITY,OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)  ARISING IN ANY
+// WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
+// OF SUCH DAMAGE.
+
+#include <math.h>
+#include <sdaa_runtime.h>
+#include <simd.h>
+#include <string.h>
+
+#include "ual/kernel/rwkv7/rwkv7.h"
+
+using namespace sdaa;
+
+constexpr int width = 64;
+constexpr int inputs = 6;
+
+template <int rows>
+__device__ __always_inline void wkv7_forward(const float* input, const float* initial,
+                                             float* output, float* final, int steps, int heads) {
+    static_assert(width % rows == 0);
+    alignas(32) float state[rows][width];
+    alignas(32) float vectors[inputs][width];
+    alignas(32) float result[rows];
+    constexpr int tasks_per_head = width / rows;
+    // Each task advances its own state rows through the entire token chunk.
+    for (int task = threadIdx; task < heads * tasks_per_head; task += threadDim) {
+        const int h = task / tasks_per_head;
+        const int row = task % tasks_per_head * rows;
+        const int state_offset = (h * width + row) * width;
+        memcpy(state, initial + state_offset, sizeof(state));
+        for (int t = 0; t < steps; ++t) {
+            const int index = t * heads + h;
+            memcpy(vectors, input + index * inputs * width, sizeof(vectors));
+            const float* r = vectors[0];
+            const float* decay = vectors[1];
+            const float* k = vectors[2];
+            const float* v = vectors[3];
+            const float* kk = vectors[4];
+            const float* beta = vectors[5];
+            for (int i = 0; i < rows; ++i) {
+                float correction = 0.0f;
+                for (int j = 0; j < width; ++j)
+                    correction -= state[i][j] * kk[j];
+                float y = 0.0f;
+                for (int j = 0; j < width; ++j) {
+                    float s =
+                        state[i][j] * decay[j] + correction * (kk[j] * beta[j]) + v[row + i] * k[j];
+                    state[i][j] = s;
+                    y += s * r[j];
+                }
+                result[i] = y;
+            }
+            memcpy(output + index * width + row, result, sizeof(result));
+        }
+        memcpy(final + state_offset, state, sizeof(state));
+    }
+}
+
+__device__ __always_inline void wkv7_forward_simd_8heads(const float* input, const float* initial,
+                                                         float* output, float* final, int steps) {
+    constexpr int heads = 8;
+    constexpr int rows = 16;
+    constexpr int tasks_per_head = width / rows;
+    alignas(64) float row_state[rows][width];
+    alignas(64) float column_state[width][rows];
+    constexpr int token_tile = 8;
+    alignas(64) float vectors[2][token_tile][inputs][width];
+    alignas(64) float result[token_tile][rows];
+
+    // Each SIMD lane follows one state row, preserving the 64-term order.
+    for (int task = threadIdx; task < heads * tasks_per_head; task += threadDim) {
+        const int h = task / tasks_per_head;
+        const int row = task % tasks_per_head * rows;
+        const int state_offset = (h * width + row) * width;
+        memcpy(row_state, initial + state_offset, sizeof(row_state));
+        for (int j = 0; j < width; ++j)
+            for (int i = 0; i < rows; ++i)
+                column_state[j][i] = row_state[i][j];
+
+        // Prefetch the next strided token tile while processing the current tile.
+        constexpr size_t record = sizeof(vectors[0][0]);
+        int buffer = 0;
+        const int first_count = steps < token_tile ? steps : token_tile;
+        memcpy_async(vectors[buffer], input + h * inputs * width, first_count * record, record,
+                     {0, (heads - 1) * record}, MemcpyGlobalToSpm);
+        memcpy_wait();
+        for (int begin = 0; begin < steps; begin += token_tile) {
+            const int remaining = steps - begin;
+            const int count = remaining < token_tile ? remaining : token_tile;
+            const int index = begin * heads + h;
+            const int next = begin + token_tile;
+            const bool has_next = next < steps;
+            if (has_next) {
+                const int tail = steps - next;
+                const int next_count = tail < token_tile ? tail : token_tile;
+                const size_t next_index = static_cast<size_t>(next) * heads + h;
+                memcpy_async(vectors[1 - buffer], input + next_index * inputs * width,
+                             next_count * record, record, {0, (heads - 1) * record},
+                             MemcpyGlobalToSpm);
+            }
+            for (int t = 0; t < count; ++t) {
+                const float* r = vectors[buffer][t][0];
+                const float* decay = vectors[buffer][t][1];
+                const float* k = vectors[buffer][t][2];
+                const float* v = vectors[buffer][t][3];
+                const float* kk = vectors[buffer][t][4];
+                const float* beta = vectors[buffer][t][5];
+                // Unroll both column loops without regrouping FP32 sums.
+                floatv16 correction = 0.0f;
+#pragma clang loop unroll_count(8)
+                for (int j = 0; j < width; ++j) {
+                    floatv16 state_column;
+                    simd_load(state_column, column_state[j]);
+                    const floatv16 unit_key = kk[j];
+                    correction -= state_column * unit_key;
+                }
+                floatv16 values;
+                simd_load(values, v + row);
+                floatv16 y = 0.0f;
+#pragma clang loop unroll_count(8)
+                for (int j = 0; j < width; ++j) {
+                    floatv16 state_column;
+                    simd_load(state_column, column_state[j]);
+                    const floatv16 step_decay = decay[j];
+                    const floatv16 update = kk[j] * beta[j];
+                    const floatv16 key = k[j];
+                    const floatv16 receptance = r[j];
+                    const floatv16 next =
+                        state_column * step_decay + correction * update + values * key;
+                    simd_store(next, column_state[j]);
+                    y += next * receptance;
+                }
+                simd_store(y, result[t]);
+            }
+            if (has_next)
+                memcpy_wait();
+            memcpy_stride(output + index * width + row, result, count * sizeof(result[0]),
+                          sizeof(result[0]), {(heads * width - rows) * sizeof(float), 0});
+            buffer = 1 - buffer;
+        }
+
+        for (int j = 0; j < width; ++j)
+            for (int i = 0; i < rows; ++i)
+                row_state[i][j] = column_state[j][i];
+        memcpy(final + state_offset, row_state, sizeof(row_state));
+    }
+}
+
+__global__ void teco_slave_rwkv7_forward_simd_8heads(tecoops::ual::args::Rwkv7ForwardArgs arg) {
+    wkv7_forward_simd_8heads(
+        static_cast<const float*>(arg.input), static_cast<const float*>(arg.initial),
+        static_cast<float*>(arg.output), static_cast<float*>(arg.final), arg.steps);
+}
+__global__ void teco_slave_rwkv7_forward_generic(tecoops::ual::args::Rwkv7ForwardArgs arg) {
+    wkv7_forward<width>(static_cast<const float*>(arg.input),
+                        static_cast<const float*>(arg.initial), static_cast<float*>(arg.output),
+                        static_cast<float*>(arg.final), arg.steps, arg.heads);
+}
+
+template <int rows>
+__device__ __always_inline void wkv7_decode_fp16(const _Float16* r_hbm, const _Float16* decay_hbm,
+                                                 const _Float16* k_hbm, const _Float16* v_hbm,
+                                                 const _Float16* kk_hbm, const _Float16* a_hbm,
+                                                 float* cache, _Float16* output, int heads) {
+    alignas(32) float state[rows][width];
+    alignas(32) _Float16 input[inputs][width];
+    alignas(32) float r[width], decay[width], k[width], v[width], kk[width], update[width];
+    alignas(32) _Float16 result[rows];
+    constexpr int tasks_per_head = width / rows;
+    for (int task = threadIdx; task < heads * tasks_per_head; task += threadDim) {
+        const int h = task / tasks_per_head;
+        const int row = task % tasks_per_head * rows;
+        const int offset = h * width;
+        const int state_offset = (offset + row) * width;
+        memcpy(state, cache + state_offset, sizeof(state));
+        memcpy(input[0], r_hbm + offset, sizeof(input[0]));
+        memcpy(input[1], decay_hbm + offset, sizeof(input[1]));
+        memcpy(input[2], k_hbm + offset, sizeof(input[2]));
+        memcpy(input[3], v_hbm + offset, sizeof(input[3]));
+        memcpy(input[4], kk_hbm + offset, sizeof(input[4]));
+        memcpy(input[5], a_hbm + offset, sizeof(input[5]));
+        for (int j = 0; j < width; ++j) {
+            r[j] = static_cast<float>(input[0][j]);
+            decay[j] = static_cast<float>(input[1][j]);
+            k[j] = static_cast<float>(input[2][j]);
+            v[j] = static_cast<float>(input[3][j]);
+            kk[j] = static_cast<float>(input[4][j]);
+            update[j] = kk[j] * static_cast<float>(input[5][j]);
+        }
+        for (int i = 0; i < rows; ++i) {
+            float correction = 0.0f;
+            for (int j = 0; j < width; ++j)
+                correction -= state[i][j] * kk[j];
+            float y = 0.0f;
+            for (int j = 0; j < width; ++j) {
+                const float s = state[i][j] * decay[j] + correction * update[j] + v[row + i] * k[j];
+                state[i][j] = s;
+                y += s * r[j];
+            }
+            result[i] = static_cast<_Float16>(y);
+        }
+        memcpy(output + offset + row, result, sizeof(result));
+        memcpy(cache + state_offset, state, sizeof(state));
+    }
+}
+
+__global__ void teco_slave_rwkv7_decode_8(tecoops::ual::args::Rwkv7DecodeArgs arg) {
+    wkv7_decode_fp16<8>(
+        static_cast<const _Float16*>(arg.r), static_cast<const _Float16*>(arg.decay),
+        static_cast<const _Float16*>(arg.k), static_cast<const _Float16*>(arg.v),
+        static_cast<const _Float16*>(arg.kk), static_cast<const _Float16*>(arg.a),
+        static_cast<float*>(arg.cache), static_cast<_Float16*>(arg.output), arg.heads);
+}
+__global__ void teco_slave_rwkv7_decode_16(tecoops::ual::args::Rwkv7DecodeArgs arg) {
+    wkv7_decode_fp16<16>(
+        static_cast<const _Float16*>(arg.r), static_cast<const _Float16*>(arg.decay),
+        static_cast<const _Float16*>(arg.k), static_cast<const _Float16*>(arg.v),
+        static_cast<const _Float16*>(arg.kk), static_cast<const _Float16*>(arg.a),
+        static_cast<float*>(arg.cache), static_cast<_Float16*>(arg.output), arg.heads);
+}
+__global__ void teco_slave_rwkv7_decode_64(tecoops::ual::args::Rwkv7DecodeArgs arg) {
+    wkv7_decode_fp16<64>(
+        static_cast<const _Float16*>(arg.r), static_cast<const _Float16*>(arg.decay),
+        static_cast<const _Float16*>(arg.k), static_cast<const _Float16*>(arg.v),
+        static_cast<const _Float16*>(arg.kk), static_cast<const _Float16*>(arg.a),
+        static_cast<float*>(arg.cache), static_cast<_Float16*>(arg.output), arg.heads);
+}
+
+__device__ __always_inline void decode_mix_scalar_fp16(const _Float16* current,
+                                                       const _Float16* previous,
+                                                       const _Float16* weights, _Float16* dest,
+                                                       int channels, _Float16* next_shift) {
+    constexpr int tile = 64;
+    constexpr int columns = 6;
+    alignas(32) _Float16 x[tile], old[tile], coeff[tile], out[tile];
+    for (int offset = threadIdx * tile; offset < channels; offset += threadDim * tile) {
+        memcpy(x, current + offset, sizeof(x));
+        memcpy(old, previous + offset, sizeof(old));
+        if (next_shift != nullptr)
+            memcpy(next_shift + offset, x, sizeof(x));
+        for (int j = 0; j < tile; ++j)
+            old[j] = static_cast<_Float16>(static_cast<float>(old[j]) - static_cast<float>(x[j]));
+        for (int branch = 0; branch < columns; ++branch) {
+            const int base = branch * channels + offset;
+            memcpy(coeff, weights + base, sizeof(coeff));
+            for (int j = 0; j < tile; ++j) {
+                const volatile _Float16 delta = static_cast<_Float16>(static_cast<float>(coeff[j]) *
+                                                                      static_cast<float>(old[j]));
+                out[j] =
+                    static_cast<_Float16>(static_cast<float>(x[j]) + static_cast<float>(delta));
+            }
+            memcpy(dest + base, out, sizeof(out));
+        }
+    }
+}
+
+template <int tile>
+__device__ __always_inline void decode_mix_fp16(const _Float16* current, const _Float16* previous,
+                                                const _Float16* weights, _Float16* dest,
+                                                int channels, _Float16* next_shift) {
+#pragma clang fp contract(off)
+    constexpr int lanes = 16;
+    alignas(64) _Float16 x[tile], delta[tile], coeff[inputs][tile], out[inputs][tile];
+    const size_t stride = (channels - tile) * sizeof(_Float16);
+    for (int offset = threadIdx * tile; offset < channels; offset += threadDim * tile) {
+        memcpy(x, current + offset, sizeof(x));
+        memcpy(delta, previous + offset, sizeof(delta));
+        memcpy_stride(coeff, weights + offset, sizeof(coeff), sizeof(coeff[0]), {0, stride});
+        if (next_shift != nullptr)
+            memcpy(next_shift + offset, x, sizeof(x));
+        for (int j = 0; j < tile; j += lanes) {
+            float16v16 now, old;
+            simd_load(now, x + j);
+            simd_load(old, delta + j);
+            const floatv16 xf = __builtin_convertvector(now, floatv16);
+            const floatv16 of = __builtin_convertvector(old, floatv16);
+            // Match the three separate FP16 operations in the model. The
+            // volatile intermediates preserve the two FP16 rounding boundaries.
+            const volatile float16v16 diff_half = __builtin_convertvector(of - xf, float16v16);
+            const floatv16 difference = __builtin_convertvector(diff_half, floatv16);
+            for (int branch = 0; branch < inputs; ++branch) {
+                float16v16 weight;
+                simd_load(weight, coeff[branch] + j);
+                const floatv16 wf = __builtin_convertvector(weight, floatv16);
+                const volatile float16v16 product =
+                    __builtin_convertvector(wf * difference, float16v16);
+                const float16v16 mixed = __builtin_convertvector(
+                    xf + __builtin_convertvector(product, floatv16), float16v16);
+                simd_store(mixed, out[branch] + j);
+            }
+        }
+        memcpy_stride(dest + offset, out, sizeof(out), sizeof(out[0]), {stride, 0});
+    }
+}
+
+__global__ void teco_slave_rwkv7_mix_128(tecoops::ual::args::Rwkv7MixArgs arg) {
+    decode_mix_fp16<128>(
+        static_cast<const _Float16*>(arg.current), static_cast<const _Float16*>(arg.previous),
+        static_cast<const _Float16*>(arg.weights), static_cast<_Float16*>(arg.dest), arg.channels,
+        static_cast<_Float16*>(arg.next_shift));
+}
+__global__ void teco_slave_rwkv7_mix_scalar(tecoops::ual::args::Rwkv7MixArgs arg) {
+    decode_mix_scalar_fp16(
+        static_cast<const _Float16*>(arg.current), static_cast<const _Float16*>(arg.previous),
+        static_cast<const _Float16*>(arg.weights), static_cast<_Float16*>(arg.dest), arg.channels,
+        static_cast<_Float16*>(arg.next_shift));
+}
+
+template <int branches>
+__device__ __always_inline void prefill_mix_fp16(const _Float16* current, const _Float16* previous,
+                                                 const _Float16* weights, _Float16* dest, int steps,
+                                                 int channels) {
+#pragma clang fp contract(off)
+    constexpr int max_channels = 4096;
+    constexpr int tile_steps = 4;
+    constexpr int lanes = 16;
+    constexpr int tile_size = max_channels * tile_steps;
+
+    alignas(64) _Float16 current_tile[max_channels + tile_size];
+    alignas(64) _Float16 delta[branches == 1 ? 1 : tile_size], output[tile_size];
+    alignas(64) _Float16 coeff[branches * max_channels];
+    if (threadIdx * tile_steps >= steps)
+        return;
+    memcpy(coeff, weights, branches * channels * sizeof(_Float16));
+    for (int begin = threadIdx * tile_steps; begin < steps; begin += threadDim * tile_steps) {
+        const int rows = steps - begin < tile_steps ? steps - begin : tile_steps;
+        const int elements = rows * channels;
+        if (begin == 0) {
+            memcpy(current_tile, previous, channels * sizeof(_Float16));
+            memcpy(current_tile + channels, current, elements * sizeof(_Float16));
+        } else {
+            memcpy(current_tile, current + (begin - 1) * channels,
+                   (elements + channels) * sizeof(_Float16));
+        }
+
+        if constexpr (branches > 1) {
+            for (int i = 0; i < elements; i += lanes) {
+                float16v16 now, old;
+                simd_load(now, current_tile + channels + i);
+                simd_load(old, current_tile + i);
+                const float16v16 difference = old - now;
+                simd_store(difference, delta + i);
+            }
+        }
+        for (int branch = 0; branch < branches; ++branch) {
+            for (int row = 0; row < elements; row += channels) {
+                for (int c = 0; c < channels; c += lanes) {
+                    float16v16 now, difference, weight;
+                    simd_load(now, current_tile + channels + row + c);
+                    if constexpr (branches == 1) {
+                        float16v16 old;
+                        simd_load(old, current_tile + row + c);
+                        const volatile float16v16 rounded = old - now;
+                        difference = rounded;
+                    } else {
+                        simd_load(difference, delta + row + c);
+                    }
+                    simd_load(weight, coeff + branch * channels + c);
+                    // Keep the same FP16 rounding boundary as two PyTorch operations.
+                    const volatile float16v16 product = weight * difference;
+                    const float16v16 mixed = now + product;
+                    simd_store(mixed, output + row + c);
+                }
+            }
+            memcpy(dest + (branch * steps + begin) * channels, output, elements * sizeof(_Float16));
+        }
+    }
+}
+
+__global__ void teco_slave_rwkv7_prefill_mix_1(tecoops::ual::args::Rwkv7PrefillMixArgs arg) {
+    prefill_mix_fp16<1>(static_cast<const _Float16*>(arg.current),
+                        static_cast<const _Float16*>(arg.previous),
+                        static_cast<const _Float16*>(arg.weights), static_cast<_Float16*>(arg.dest),
+                        arg.steps, arg.channels);
+}
+__global__ void teco_slave_rwkv7_prefill_mix_6(tecoops::ual::args::Rwkv7PrefillMixArgs arg) {
+    prefill_mix_fp16<6>(static_cast<const _Float16*>(arg.current),
+                        static_cast<const _Float16*>(arg.previous),
+                        static_cast<const _Float16*>(arg.weights), static_cast<_Float16*>(arg.dest),
+                        arg.steps, arg.channels);
+}
+
+__device__ __always_inline void decode_adjust_kv(const _Float16* k, const _Float16* v,
+                                                 const _Float16* a, const _Float16* ka,
+                                                 const _Float16* first, const _Float16* gate,
+                                                 _Float16* out_k, _Float16* out_v, int channels) {
+    constexpr int tile = 16;
+    alignas(32) _Float16 key[tile], value[tile], alpha[tile], ka_local[tile], v_first[tile],
+        v_gate[tile];
+    alignas(32) _Float16 k_adjusted[tile], v_adjusted[tile];
+    for (int offset = threadIdx * tile; offset < channels; offset += threadDim * tile) {
+        memcpy(key, k + offset, sizeof(key));
+        memcpy(value, v + offset, sizeof(value));
+        memcpy(alpha, a + offset, sizeof(alpha));
+        memcpy(ka_local, ka + offset, sizeof(ka_local));
+        memcpy(v_first, first + offset, sizeof(v_first));
+        memcpy(v_gate, gate + offset, sizeof(v_gate));
+        for (int j = 0; j < tile; ++j) {
+            const volatile _Float16 gate_shift =
+                static_cast<_Float16>(static_cast<float>(alpha[j]) - 1.0f);
+            const volatile _Float16 k_delta =
+                static_cast<_Float16>(static_cast<float>(gate_shift) * ka_local[j]);
+            const volatile _Float16 k_factor =
+                static_cast<_Float16>(1.0f + static_cast<float>(k_delta));
+            k_adjusted[j] = static_cast<_Float16>(static_cast<float>(key[j]) * k_factor);
+            const volatile _Float16 distance =
+                static_cast<_Float16>(static_cast<float>(v_first[j]) - value[j]);
+            const volatile _Float16 blend =
+                static_cast<_Float16>(static_cast<float>(distance) * v_gate[j]);
+            v_adjusted[j] = static_cast<_Float16>(static_cast<float>(value[j]) + blend);
+        }
+        memcpy(out_k + offset, k_adjusted, sizeof(k_adjusted));
+        memcpy(out_v + offset, v_adjusted, sizeof(v_adjusted));
+    }
+}
+
+__global__ void teco_slave_rwkv7_adjust_kv(tecoops::ual::args::Rwkv7AdjustKvArgs arg) {
+    decode_adjust_kv(static_cast<const _Float16*>(arg.k), static_cast<const _Float16*>(arg.v),
+                     static_cast<const _Float16*>(arg.a), static_cast<const _Float16*>(arg.ka),
+                     static_cast<const _Float16*>(arg.first),
+                     static_cast<const _Float16*>(arg.gate), static_cast<_Float16*>(arg.out_k),
+                     static_cast<_Float16*>(arg.out_v), arg.channels);
+}
+
+__device__ __always_inline void decode_prepare_kv(const _Float16* k, const _Float16* v,
+                                                  const _Float16* a, const _Float16* ka,
+                                                  const _Float16* first, const _Float16* gate,
+                                                  const _Float16* kk_weight, _Float16* out_k,
+                                                  _Float16* out_v, _Float16* out_kk, int heads) {
+    alignas(32) _Float16 key[width], value[width], alpha[width], ka_local[width];
+    alignas(32) _Float16 v_first[width], v_gate[width], kk_local[width], unit_key[width];
+    alignas(32) _Float16 k_adjusted[width], v_adjusted[width];
+    for (int h = threadIdx; h < heads; h += threadDim) {
+        const int base = h * width;
+        memcpy(key, k + base, sizeof(key));
+        memcpy(value, v + base, sizeof(value));
+        memcpy(alpha, a + base, sizeof(alpha));
+        memcpy(ka_local, ka + base, sizeof(ka_local));
+        memcpy(v_first, first + base, sizeof(v_first));
+        memcpy(v_gate, gate + base, sizeof(v_gate));
+        memcpy(kk_local, kk_weight + base, sizeof(kk_local));
+        float sum_squares = 0.0f;
+        for (int j = 0; j < width; ++j) {
+            const volatile _Float16 product =
+                static_cast<_Float16>(static_cast<float>(key[j]) * kk_local[j]);
+            unit_key[j] = product;
+            const float x = static_cast<float>(product);
+            sum_squares += x * x;
+        }
+        // linalg.vector_norm rounds to FP16 before normalize divides by the norm.
+        const volatile _Float16 norm = static_cast<_Float16>(sqrtf(sum_squares));
+        const float divisor = static_cast<float>(norm);
+        for (int j = 0; j < width; ++j) {
+            unit_key[j] = static_cast<_Float16>(static_cast<float>(unit_key[j]) / divisor);
+            const volatile _Float16 gate_shift =
+                static_cast<_Float16>(static_cast<float>(alpha[j]) - 1.0f);
+            const volatile _Float16 k_delta =
+                static_cast<_Float16>(static_cast<float>(gate_shift) * ka_local[j]);
+            const volatile _Float16 k_factor =
+                static_cast<_Float16>(1.0f + static_cast<float>(k_delta));
+            k_adjusted[j] = static_cast<_Float16>(static_cast<float>(key[j]) * k_factor);
+            const volatile _Float16 distance =
+                static_cast<_Float16>(static_cast<float>(v_first[j]) - value[j]);
+            const volatile _Float16 blend =
+                static_cast<_Float16>(static_cast<float>(distance) * v_gate[j]);
+            v_adjusted[j] = static_cast<_Float16>(static_cast<float>(value[j]) + blend);
+        }
+        memcpy(out_k + base, k_adjusted, sizeof(k_adjusted));
+        memcpy(out_v + base, v_adjusted, sizeof(v_adjusted));
+        memcpy(out_kk + base, unit_key, sizeof(unit_key));
+    }
+}
+
+__global__ void teco_slave_rwkv7_prepare_kv(tecoops::ual::args::Rwkv7PrepareKvArgs arg) {
+    decode_prepare_kv(
+        static_cast<const _Float16*>(arg.k), static_cast<const _Float16*>(arg.v),
+        static_cast<const _Float16*>(arg.a), static_cast<const _Float16*>(arg.ka),
+        static_cast<const _Float16*>(arg.first), static_cast<const _Float16*>(arg.gate),
+        static_cast<const _Float16*>(arg.kk_weight), static_cast<_Float16*>(arg.out_k),
+        static_cast<_Float16*>(arg.out_v), static_cast<_Float16*>(arg.out_kk), arg.heads);
+}
+
+__device__ __always_inline void time_mix_output_fp16(const _Float16* wkv, const _Float16* r,
+                                                     const _Float16* k, const _Float16* v,
+                                                     const _Float16* rk, const _Float16* gain,
+                                                     const _Float16* weight, const _Float16* bias,
+                                                     _Float16* output, float eps, int heads) {
+    alignas(32) _Float16 y[width], r_local[width], k_local[width], val[width];
+    alignas(32) _Float16 rk_local[width], g[width], scale[width], offset[width], out[width];
+    for (int h = threadIdx; h < heads; h += threadDim) {
+        const int base = h * width;
+        memcpy(y, wkv + base, sizeof(y));
+        memcpy(r_local, r + base, sizeof(r_local));
+        memcpy(k_local, k + base, sizeof(k_local));
+        memcpy(val, v + base, sizeof(val));
+        memcpy(rk_local, rk + base, sizeof(rk_local));
+        memcpy(g, gain + base, sizeof(g));
+        memcpy(scale, weight + base, sizeof(scale));
+        memcpy(offset, bias + base, sizeof(offset));
+        float mean = 0.0f;
+        float bonus = 0.0f;
+        for (int j = 0; j < width; ++j) {
+            mean += static_cast<float>(y[j]);
+            const volatile _Float16 product =
+                static_cast<_Float16>(static_cast<float>(r_local[j]) * k_local[j]);
+            const volatile _Float16 weighted =
+                static_cast<_Float16>(static_cast<float>(product) * rk_local[j]);
+            bonus += static_cast<float>(weighted);
+        }
+        mean *= 1.0f / width;
+        float sum_squares = 0.0f;
+        for (int j = 0; j < width; ++j) {
+            const float centered = static_cast<float>(y[j]) - mean;
+            sum_squares += centered * centered;
+        }
+        const float inv_std = 1.0f / sqrtf(sum_squares / width + eps);
+        const volatile _Float16 bonus_half = static_cast<_Float16>(bonus);
+        for (int j = 0; j < width; ++j) {
+            const float normal = (static_cast<float>(y[j]) - mean) * inv_std;
+            const volatile _Float16 scaled = static_cast<_Float16>(normal * scale[j] + offset[j]);
+            const volatile _Float16 correction =
+                static_cast<_Float16>(static_cast<float>(bonus_half) * val[j]);
+            const volatile _Float16 combined =
+                static_cast<_Float16>(static_cast<float>(scaled) + correction);
+            out[j] = static_cast<_Float16>(static_cast<float>(combined) * g[j]);
+        }
+        memcpy(output + base, out, sizeof(out));
+    }
+}
+
+__device__ __always_inline void time_mix_output_tiled_fp16(const _Float16* wkv, const _Float16* r,
+                                                           const _Float16* k, const _Float16* v,
+                                                           const _Float16* rk, const _Float16* gain,
+                                                           const _Float16* weight,
+                                                           const _Float16* bias, _Float16* output,
+                                                           float eps, int heads) {
+    // Amortize DMA over consecutive token/head pairs.
+    constexpr int tile = 8;
+    alignas(64) _Float16 data[8][tile][width];
+    alignas(64) _Float16 result[tile][width];
+    for (int first = threadIdx * tile; first < heads; first += threadDim * tile) {
+        const int base = first * width;
+        memcpy(data[0], wkv + base, sizeof(data[0]));
+        memcpy(data[1], r + base, sizeof(data[1]));
+        memcpy(data[2], k + base, sizeof(data[2]));
+        memcpy(data[3], v + base, sizeof(data[3]));
+        memcpy(data[4], rk + base, sizeof(data[4]));
+        memcpy(data[5], gain + base, sizeof(data[5]));
+        memcpy(data[6], weight + base, sizeof(data[6]));
+        memcpy(data[7], bias + base, sizeof(data[7]));
+        for (int h = 0; h < tile; ++h) {
+            const _Float16* y = data[0][h];
+            const _Float16* r_local = data[1][h];
+            const _Float16* k_local = data[2][h];
+            const _Float16* val = data[3][h];
+            const _Float16* rk_local = data[4][h];
+            const _Float16* g = data[5][h];
+            const _Float16* scale = data[6][h];
+            const _Float16* offset = data[7][h];
+            _Float16* out = result[h];
+            constexpr int lanes = 16;
+            // Match the scalar reduction order from the single-head kernel.
+            float mean = 0.0f;
+            float bonus = 0.0f;
+#pragma clang loop unroll_count(16)
+            for (int j = 0; j < width; ++j) {
+                mean += static_cast<float>(y[j]);
+                const volatile _Float16 product =
+                    static_cast<_Float16>(static_cast<float>(r_local[j]) * k_local[j]);
+                const volatile _Float16 weighted =
+                    static_cast<_Float16>(static_cast<float>(product) * rk_local[j]);
+                bonus += static_cast<float>(weighted);
+            }
+            mean *= 1.0f / width;
+            float sum_squares = 0.0f;
+#pragma clang loop unroll_count(16)
+            for (int j = 0; j < width; ++j) {
+                const float centered = static_cast<float>(y[j]) - mean;
+                sum_squares += centered * centered;
+            }
+            const float inv_std = 1.0f / sqrtf(sum_squares / width + eps);
+            const volatile _Float16 bonus_half = static_cast<_Float16>(bonus);
+            const floatv16 mean_vec = mean, inv_vec = inv_std,
+                           bonus_vec = static_cast<float>(bonus_half);
+            for (int j = 0; j < width; j += lanes) {
+                float16v16 yy, gg, ss, bb, vv;
+                simd_load(yy, y + j);
+                simd_load(gg, g + j);
+                simd_load(ss, scale + j);
+                simd_load(bb, offset + j);
+                simd_load(vv, val + j);
+                const floatv16 normal =
+                    (__builtin_convertvector(yy, floatv16) - mean_vec) * inv_vec;
+                // Preserve FP16 rounding before the bonus and gate.
+                const volatile float16v16 scaled =
+                    __builtin_convertvector(normal * __builtin_convertvector(ss, floatv16) +
+                                                __builtin_convertvector(bb, floatv16),
+                                            float16v16);
+                const volatile float16v16 correction = __builtin_convertvector(
+                    bonus_vec * __builtin_convertvector(vv, floatv16), float16v16);
+                const volatile float16v16 combined =
+                    __builtin_convertvector(__builtin_convertvector(scaled, floatv16) +
+                                                __builtin_convertvector(correction, floatv16),
+                                            float16v16);
+                const float16v16 output_vec =
+                    __builtin_convertvector(__builtin_convertvector(combined, floatv16) *
+                                                __builtin_convertvector(gg, floatv16),
+                                            float16v16);
+                simd_store(output_vec, out + j);
+            }
+        }
+        memcpy(output + base, result, sizeof(result));
+    }
+}
+
+__global__ void teco_slave_rwkv7_time_mix_output_tiled_fp16(
+    tecoops::ual::args::Rwkv7TimeMixOutputArgs arg) {
+    time_mix_output_tiled_fp16(
+        static_cast<const _Float16*>(arg.wkv), static_cast<const _Float16*>(arg.r),
+        static_cast<const _Float16*>(arg.k), static_cast<const _Float16*>(arg.v),
+        static_cast<const _Float16*>(arg.rk), static_cast<const _Float16*>(arg.gain),
+        static_cast<const _Float16*>(arg.weight), static_cast<const _Float16*>(arg.bias),
+        static_cast<_Float16*>(arg.output), arg.eps, arg.heads);
+}
+__global__ void teco_slave_rwkv7_time_mix_output_fp16(
+    tecoops::ual::args::Rwkv7TimeMixOutputArgs arg) {
+    time_mix_output_fp16(
+        static_cast<const _Float16*>(arg.wkv), static_cast<const _Float16*>(arg.r),
+        static_cast<const _Float16*>(arg.k), static_cast<const _Float16*>(arg.v),
+        static_cast<const _Float16*>(arg.rk), static_cast<const _Float16*>(arg.gain),
+        static_cast<const _Float16*>(arg.weight), static_cast<const _Float16*>(arg.bias),
+        static_cast<_Float16*>(arg.output), arg.eps, arg.heads);
+}
+
+template <bool mix>
+__device__ __always_inline void ffn_decode_pointwise(const _Float16* input, const _Float16* old,
+                                                     const _Float16* coeff, _Float16* output,
+                                                     int channels, _Float16* next_shift) {
+    constexpr int tile = 64;
+    alignas(32) _Float16 x[tile], previous[tile], weight[tile], out[tile];
+    for (int offset = threadIdx * tile; offset < channels; offset += threadDim * tile) {
+        memcpy(x, input + offset, sizeof(x));
+        if constexpr (mix) {
+            memcpy(previous, old + offset, sizeof(previous));
+            if (next_shift != nullptr)
+                memcpy(next_shift + offset, x, sizeof(x));
+            memcpy(weight, coeff + offset, sizeof(weight));
+        }
+        for (int j = 0; j < tile; ++j) {
+            const float cur = static_cast<float>(x[j]);
+            if constexpr (mix) {
+                const volatile _Float16 delta =
+                    static_cast<_Float16>(static_cast<float>(previous[j]) - cur);
+                const volatile _Float16 added =
+                    static_cast<_Float16>(static_cast<float>(delta) * weight[j]);
+                out[j] = static_cast<_Float16>(cur + static_cast<float>(added));
+            } else {
+                const float relu = cur < 0.0f ? 0.0f : cur;
+                out[j] = static_cast<_Float16>(relu * relu);
+            }
+        }
+        memcpy(output + offset, out, sizeof(out));
+    }
+}
+
+__global__ void teco_slave_rwkv7_ffn_mix(tecoops::ual::args::Rwkv7FfnPointwiseArgs arg) {
+    ffn_decode_pointwise<true>(
+        static_cast<const _Float16*>(arg.input), static_cast<const _Float16*>(arg.old),
+        static_cast<const _Float16*>(arg.coeff), static_cast<_Float16*>(arg.output), arg.channels,
+        static_cast<_Float16*>(arg.next_shift));
+}
+__global__ void teco_slave_rwkv7_ffn_relu_square(tecoops::ual::args::Rwkv7FfnPointwiseArgs arg) {
+    ffn_decode_pointwise<false>(static_cast<const _Float16*>(arg.input), nullptr, nullptr,
+                                static_cast<_Float16*>(arg.output), arg.channels, nullptr);
+}
+
+__device__ __always_inline void decode_gate_outputs(const _Float16* w, const _Float16* a,
+                                                    const _Float16* v, const _Float16* w0,
+                                                    const _Float16* a0, const _Float16* v0,
+                                                    _Float16* decay, _Float16* alpha,
+                                                    _Float16* gate, int channels) {
+    constexpr int tile = 16;
+    alignas(32) _Float16 w_local[tile], a_local[tile], v_local[tile];
+    alignas(32) _Float16 w_bias[tile], a_bias[tile], v_bias[tile];
+    for (int offset = threadIdx * tile; offset < channels; offset += threadDim * tile) {
+        memcpy(w_local, w + offset, sizeof(w_local));
+        memcpy(a_local, a + offset, sizeof(a_local));
+        memcpy(v_local, v + offset, sizeof(v_local));
+        memcpy(w_bias, w0 + offset, sizeof(w_bias));
+        memcpy(a_bias, a0 + offset, sizeof(a_bias));
+        memcpy(v_bias, v0 + offset, sizeof(v_bias));
+        for (int j = 0; j < tile; ++j) {
+            const volatile _Float16 w_sum =
+                static_cast<_Float16>(static_cast<float>(w_local[j]) + w_bias[j]);
+            const volatile _Float16 a_sum =
+                static_cast<_Float16>(static_cast<float>(a_local[j]) + a_bias[j]);
+            const volatile _Float16 v_sum =
+                static_cast<_Float16>(static_cast<float>(v_local[j]) + v_bias[j]);
+            const volatile _Float16 w_sig =
+                static_cast<_Float16>(1.f / (1.f + expf(-static_cast<float>(w_sum))));
+            const volatile _Float16 log_w =
+                static_cast<_Float16>(-0.6065306597126334f * static_cast<float>(w_sig));
+            w_local[j] = static_cast<_Float16>(expf(static_cast<float>(log_w)));
+            a_local[j] = static_cast<_Float16>(1.f / (1.f + expf(-static_cast<float>(a_sum))));
+            v_local[j] = static_cast<_Float16>(1.f / (1.f + expf(-static_cast<float>(v_sum))));
+        }
+        memcpy(decay + offset, w_local, sizeof(w_local));
+        memcpy(alpha + offset, a_local, sizeof(a_local));
+        memcpy(gate + offset, v_local, sizeof(v_local));
+    }
+}
+
+__global__ void teco_slave_rwkv7_gate_outputs(tecoops::ual::args::Rwkv7GateOutputsArgs arg) {
+    decode_gate_outputs(static_cast<const _Float16*>(arg.w), static_cast<const _Float16*>(arg.a),
+                        static_cast<const _Float16*>(arg.v), static_cast<const _Float16*>(arg.w0),
+                        static_cast<const _Float16*>(arg.a0), static_cast<const _Float16*>(arg.v0),
+                        static_cast<_Float16*>(arg.decay), static_cast<_Float16*>(arg.alpha),
+                        static_cast<_Float16*>(arg.gate), arg.channels);
+}

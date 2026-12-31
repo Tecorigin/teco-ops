@@ -149,6 +149,7 @@ if with_torch == "ON":
             "cmake",
             "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=" + teco_lib_dir,
             "-DCMAKE_PREFIX_PATH=" + torch_cmake_prefix,
+            "-DPython3_EXECUTABLE=" + sys.executable,
             "-DWITH_TORCH=ON",
             "-DTORCH_SDAA_HOME=" + torch_sdaa_home,
             "-S",
@@ -188,7 +189,7 @@ if with_torch == "ON":
         ext_modules = [
             TecoExtension(
                 name="tecoops._torch_ext",
-                sources=["api/torch_ext.cpp"],
+                sources=["api/torch_ext.cpp", "api/rwkv7.cpp"],
                 include_dirs=[
                     "teco",
                     torch_sdaa_include,
