@@ -16,7 +16,8 @@ add_compile_options(-Werror)
 
 option(WITH_TORCH "Enable PyTorch support" OFF)
 if(WITH_TORCH)
-    find_package(Python3 REQUIRED COMPONENTS Development)
+    # Resolve the development files for the interpreter building the wheel.
+    find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
     find_package(Torch REQUIRED)
     add_definitions(-DWITH_TORCH)
     include_directories(${TORCH_INCLUDE_DIRS})
