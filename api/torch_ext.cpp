@@ -120,18 +120,7 @@ void flash_attn_varlen_func_torch(
                 "softmax_scale must be finite and representable as float32");
     const float scale = static_cast<float>(softmax_scale);
 
-    int batch_size = seqused_k.size(0);
     int max_block_num = k.size(0);
-
-    // parse q_seq_lens
-    auto cu_seqlens_q_cpu = cu_seqlens_q.cpu();
-    auto cu_ptr = cu_seqlens_q_cpu.data_ptr<int>();
-    auto q_lens_cpu = torch::empty({batch_size}, torch::kInt32);
-    auto ql_cpu_ptr = q_lens_cpu.data_ptr<int>();
-    for (int b = 0; b < batch_size; b++) {
-        ql_cpu_ptr[b] = cu_ptr[b + 1] - cu_ptr[b];
-    }
-    auto q_lens = q_lens_cpu.to("sdaa");
 
     if (!out.defined()) {
         out = torch::zeros_like(q);
@@ -155,9 +144,10 @@ void flash_attn_varlen_func_torch(
     make_desc(vCacheDesc, TECOOPS_DATA_HALF, v);
     make_desc(oDataDesc, TECOOPS_DATA_HALF, out);
 
-    tecoopsFlashAttentionWithScale(handle,
+    // Pass the device offsets through unchanged, just as the plugin does.
+    const auto status = tecoopsFlashAttentionCuSeqlensQWithScale(handle,
                           max_seqlen_q, max_seqlen_k, max_block_num, scale,
-                          (const int*)q_lens.data_ptr(), (const int *)seqused_k.data_ptr(),
+                          (const int*)cu_seqlens_q.data_ptr(), (const int *)seqused_k.data_ptr(),
                           blockTableDesc, block_table.data_ptr(),
                           qDataDesc, q.data_ptr(),
                           kCacheDesc, k.data_ptr(),
@@ -170,6 +160,9 @@ void flash_attn_varlen_func_torch(
     tecoopsDestroyTensorDescriptor(kCacheDesc);
     tecoopsDestroyTensorDescriptor(vCacheDesc);
     tecoopsDestroyTensorDescriptor(oDataDesc);
+    TORCH_CHECK(status == TECOOPS_STATUS_SUCCESS,
+                "flash_attn_varlen_func rejected parameters (status ",
+                static_cast<int>(status), ")");
 }
 
 void causal_conv1d_fn_torch(

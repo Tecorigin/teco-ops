@@ -51,6 +51,13 @@ pushd ..
     python -m pip install --force-reinstall ./dist/tecoops-*.whl
 popd
 
+# The rejection contract uses mocks, so it can also run on source archives
+# where get_op.py cannot infer the affected operators from git.
+if [[ -z "$ops" || ";$ops;" == *";flash_attention;"* ]]; then
+    FAILED_STEP="运行 FlashAttention 拒绝契约测试"
+    (cd ../plugin_test && python -m unittest test_flash_attention_rejection_contract)
+fi
+
 FAILED_STEP="运行 python api 测试"
 echo "======================================================"
 echo "run python api tests"

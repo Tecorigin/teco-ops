@@ -70,10 +70,13 @@ static tecoopsStatus_t flashAttentionCheckArgs(tecoopsHandle_t handle,
     return TECOOPS_STATUS_SUCCESS;
 }
 
-tecoopsStatus_t tecoopsFlashAttentionWithScale(tecoopsHandle_t handle,
+static tecoopsStatus_t tecoopsFlashAttentionImpl(
+                                      tecoopsHandle_t handle,
                                       int max_seqlen_q, int max_seqlen_k,
-                                      int max_block_num, float softmax_scale, const int *q_seq_lens,
-                                      const int *kv_seq_lens, 
+                                      int max_block_num, const int *q_seq_lens,
+                                      const int *kv_seq_lens,
+                                      int q_seq_lens_are_cumulative,
+                                      const float *explicit_scale,
                                       const tecoopsTensorDescriptor_t blockTableDesc,
                                       const void *blockTable,
                                       const tecoopsTensorDescriptor_t qDataDesc,
@@ -90,7 +93,7 @@ tecoopsStatus_t tecoopsFlashAttentionWithScale(tecoopsHandle_t handle,
         return TECOOPS_STATUS_NOT_INITIALIZED;
     }
 
-    if (!std::isfinite(softmax_scale)) {
+    if (explicit_scale && !std::isfinite(*explicit_scale)) {
         ERROR("softmax_scale must be finite\n");
         return TECOOPS_STATUS_BAD_PARAM;
     }
@@ -106,7 +109,9 @@ tecoopsStatus_t tecoopsFlashAttentionWithScale(tecoopsHandle_t handle,
     args.max_q_seq_len = max_seqlen_q;              // useless
     args.max_k_seq_len = max_seqlen_k;
     args.max_block_num = kCacheDesc->dimA[0];
-    args.softmax_scale = softmax_scale;
+    args.q_seq_lens_are_cumulative = q_seq_lens_are_cumulative;
+    args.softmax_scale = explicit_scale ? *explicit_scale
+                                        : 1.0f / std::sqrt(float(args.size_per_head));
     args.q_seq_lens = q_seq_lens;
     args.kv_seq_lens = kv_seq_lens;
     args.block_table = (int *)blockTable;
@@ -139,14 +144,72 @@ tecoopsStatus_t tecoopsFlashAttention(tecoopsHandle_t handle,
                                       const void *vCache,
                                       const tecoopsTensorDescriptor_t oDataDesc,
                                       void *oData, void *workspace) {
-    // Keep legacy validation before reading qDataDesc for the default scale.
-    const auto input_error = flashAttentionCheckArgs(handle, kCacheDesc, vCacheDesc);
-    checkTecoopsStatus(input_error);
-    // Preserve the original ABI and its default scale.
-    const float softmax_scale = 1.0f / std::sqrt(float(qDataDesc->dimA[2]));
-    return tecoopsFlashAttentionWithScale(handle,
-        max_seqlen_q, max_seqlen_k, max_block_num, softmax_scale,
-        q_seq_lens, kv_seq_lens, blockTableDesc, blockTable,
-        qDataDesc, qData, kCacheDesc, kCache, vCacheDesc, vCache,
-        oDataDesc, oData, workspace);
+    // Keep the historical per-batch q_seq_lens ABI intact. New plugin callers
+    // should use tecoopsFlashAttentionCuSeqlensQ below.
+    return tecoopsFlashAttentionImpl(
+        handle, max_seqlen_q, max_seqlen_k, max_block_num, q_seq_lens,
+        kv_seq_lens, 0, nullptr, blockTableDesc, blockTable, qDataDesc, qData,
+        kCacheDesc, kCache, vCacheDesc, vCache, oDataDesc, oData, workspace);
+}
+
+tecoopsStatus_t tecoopsFlashAttentionCuSeqlensQ(
+                                      tecoopsHandle_t handle,
+                                      int max_seqlen_q, int max_seqlen_k,
+                                      int max_block_num, const int *cu_seqlens_q,
+                                      const int *kv_seq_lens,
+                                      const tecoopsTensorDescriptor_t blockTableDesc,
+                                      const void *blockTable,
+                                      const tecoopsTensorDescriptor_t qDataDesc,
+                                      const void *qData,
+                                      const tecoopsTensorDescriptor_t kCacheDesc,
+                                      const void *kCache,
+                                      const tecoopsTensorDescriptor_t vCacheDesc,
+                                      const void *vCache,
+                                      const tecoopsTensorDescriptor_t oDataDesc,
+                                      void *oData, void *workspace) {
+    return tecoopsFlashAttentionImpl(
+        handle, max_seqlen_q, max_seqlen_k, max_block_num, cu_seqlens_q,
+        kv_seq_lens, 1, nullptr, blockTableDesc, blockTable, qDataDesc, qData,
+        kCacheDesc, kCache, vCacheDesc, vCache, oDataDesc, oData, workspace);
+}
+
+tecoopsStatus_t tecoopsFlashAttentionWithScale(tecoopsHandle_t handle,
+                                      int max_seqlen_q, int max_seqlen_k,
+                                      int max_block_num, float softmax_scale, const int *q_seq_lens,
+                                      const int *kv_seq_lens,
+                                      const tecoopsTensorDescriptor_t blockTableDesc,
+                                      const void *blockTable,
+                                      const tecoopsTensorDescriptor_t qDataDesc,
+                                      const void *qData,
+                                      const tecoopsTensorDescriptor_t kCacheDesc,
+                                      const void *kCache,
+                                      const tecoopsTensorDescriptor_t vCacheDesc,
+                                      const void *vCache,
+                                      const tecoopsTensorDescriptor_t oDataDesc,
+                                      void *oData, void *workspace) {
+    return tecoopsFlashAttentionImpl(
+        handle, max_seqlen_q, max_seqlen_k, max_block_num, q_seq_lens,
+        kv_seq_lens, 0, &softmax_scale, blockTableDesc, blockTable, qDataDesc, qData,
+        kCacheDesc, kCache, vCacheDesc, vCache, oDataDesc, oData, workspace);
+}
+
+tecoopsStatus_t tecoopsFlashAttentionCuSeqlensQWithScale(
+                                      tecoopsHandle_t handle,
+                                      int max_seqlen_q, int max_seqlen_k,
+                                      int max_block_num, float softmax_scale, const int *cu_seqlens_q,
+                                      const int *kv_seq_lens,
+                                      const tecoopsTensorDescriptor_t blockTableDesc,
+                                      const void *blockTable,
+                                      const tecoopsTensorDescriptor_t qDataDesc,
+                                      const void *qData,
+                                      const tecoopsTensorDescriptor_t kCacheDesc,
+                                      const void *kCache,
+                                      const tecoopsTensorDescriptor_t vCacheDesc,
+                                      const void *vCache,
+                                      const tecoopsTensorDescriptor_t oDataDesc,
+                                      void *oData, void *workspace) {
+    return tecoopsFlashAttentionImpl(
+        handle, max_seqlen_q, max_seqlen_k, max_block_num, cu_seqlens_q,
+        kv_seq_lens, 1, &softmax_scale, blockTableDesc, blockTable, qDataDesc, qData,
+        kCacheDesc, kCache, vCacheDesc, vCache, oDataDesc, oData, workspace);
 }

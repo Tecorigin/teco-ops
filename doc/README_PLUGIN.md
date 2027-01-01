@@ -12,6 +12,22 @@ Plugin 算子的工作流程如下：
 
 编译产物为 `libteco_ops_plugin.so`（算子核心库）和 `libTecoInferPlugin.so`（Plugin 算子库，链接 `libteco_ops_plugin.so`），与普通算子库 `libteco_ops.so` 分离构建。
 
+## FlashAttention 旧图升级（ONNX 节点 version=1）
+
+第五个输入 `cu_seqlens_q` 为设备端 int32 累计偏移，形状为 `[batch+1]`。
+第六个输入 `seqused_k` 仍是每条序列的 KV 长度，形状为 `[batch]`。
+节点版本号无法区分这两种 query 输入。迁移前请先核对图的输入名称、顺序和形状。
+
+1. 已提供累计偏移的图保留原输入。若图提供 `q_seq_lens: [batch]`，在导出端加前导零并计算前缀和。
+   例如长度 `[1, 32]` 对应偏移 `[0, 1, 33]`，最后一项应等于 `q.shape[0]`。
+2. 同步更新图、节点和运行时 feed 的第五个输入名称与形状，重新导出并构建推理引擎。
+3. 用混合 decode 和 prefill 的样例核对输出。插件和 Python 绑定都由 kernel 在设备端差分。
+   直接调用 `tecoopsFlashAttention` 的旧 C 调用方仍传逐序列长度。
+
+如果启用了可选的缩放属性，导出端还需提供 `has_softmax_scale`（int）和
+`softmax_scale`（float）。默认缩放使用 `0, 0.0`，显式零缩放使用 `1, 0.0`。
+两种路径的累计偏移输入保持一致。
+
 ## 环境要求
 
 **必需依赖：**
@@ -394,37 +410,45 @@ export LD_LIBRARY_PATH=<lib_path>:${LD_LIBRARY_PATH}
 2. ONNX 模型节点指定了 `domain="my_custom_ops"`
 3. 模型添加了 `helper.make_opsetid("my_custom_ops", 1)`
 
-## FlashAttention 长度输入迁移（PR #42）
+## Flash attention 拒绝路径复核
 
-`plugin_flash_attention` 的第五个输入现在名为 `q_seq_lens`，类型为 int32，
-形状为 `[batch_size]`，每项是该序列本次调用的 query 数量。旧输入名
-`cu_seqlens_q` 及其累计长度 `[batch_size + 1]` 不再是这个 Plugin 的输入契约；
-本版本没有旧名别名。仅改名称而继续传累计数组会违反 shape/长度语义。
+真实设备 C API 探针不依赖 TVM/TecoInference。先加载厂商 SDK 环境，使用已安装
+并经 `/proc/self/maps` 核对的同一 `.so`，在团队共享设备锁内执行：
 
-迁移旧 ONNX 图和推理脚本时，同时修改图输入、节点输入、Plugin 注册的
-`.Desc()` 和运行时 feed 的名称及 shape，并重新转换、编译模型。累计长度可在
-导出或准备请求元数据时转换为每序列长度，例如：
-
-```python
-import numpy as np
-
-cu_seqlens_q = np.asarray([0, 3, 3, 8], dtype=np.int32)
-q_seq_lens = np.ascontiguousarray(np.diff(cu_seqlens_q), dtype=np.int32)
-assert q_seq_lens.tolist() == [3, 0, 5]
-# ONNX input: name="q_seq_lens", dtype=INT32, shape=[3]
-# Engine feed: use "q_seq_lens" and upload q_seq_lens as a device input.
+```bash
+source /opt/tecoai/setvars.sh
+# WITH_TORCH builds may link libtorch.so; use this vendor Python's existing libs.
+export LD_LIBRARY_PATH=/home/py312/lib/python3.12/site-packages/torch/lib:${LD_LIBRARY_PATH:-}
+/home/py312/bin/python plugin_test/flash_attention_c_api.py \
+    --core /absolute/path/to/libteco_ops_plugin.so --gid 0
 ```
 
-累计数组应从 0 开始、单调不减，最后一项等于 `q.shape[0]`；转换后长度之和
-仍须等于 `q.shape[0]`。`seqused_k` 保持每序列实际 KV 长度 `[batch_size]`。
-独立参考与显式 scale 的 Plugin 回归入口为
-`plugin_test/test_plugin_flash_attention.py`，迁移后应重新运行。
+`--gid` 为当前可见设备序号（默认 0）。两条负例为 `head_size=48` 和
+`block_size=64`；每条必须返回 status 6 且探针自己分配的设备输出哨兵 7.0
+逐元素不变，输出记录库路径、SHA256 与断言结果。缺库或断言失败非零退出。
 
-该迁移仅针对本 PR 的 Plugin 图输入；Python
-`tecoops.flash_attn_varlen_func(..., cu_seqlens_q=...)` 仍接收累计长度。
-与 #39 的累计长度 Plugin 入口合并时，应按
-[共享接入收据](https://github.com/Tecorigin/teco-ops/blob/d19d709/doc/pr-integration-20261024.md)
-统一图和 C API 的元数据语义，不能混用两种长度数组。
+完整 SDK 测试（需要 TVM、TecoInference 和 ONNX，同样须协调设备锁）：
+
+```bash
+/home/py312/bin/python plugin_test/test_plugin_flash_attention.py
+```
+
+它保留四条数值正例与 mapped C API 的 status/sentinel 硬断言。SDK 自身只断言
+拒绝运行及可读的 status 6；若 SDK 把异常文本抹为 `std::exception`，明确标记
+SDK 状态不可读，依赖先通过的 C API 检查。SDK `set_output/get_output` 未证明
+返回同一 buffer，故不宣称 SDK sentinel untouched。失败后打印可读 SDK 输出的
+`min/max/mean/std/first8`，仅作诊断，不能据此认定 fallback 或重新分配。
+
+无设备 mock 契约回归（只依赖 NumPy，不加载 SDK/runtime）：
+
+```bash
+/home/py312/bin/python -m unittest discover -s plugin_test \
+    -p test_flash_attention_rejection_contract.py -v
+```
+
+mock 检查 SDK 成功/错误状态/无关异常仍被拒绝，输出重新分配或不可读不会被
+误判为 C API 写坏输出，并检查 C API 状态或哨兵失败仍硬失败。它不替代真实
+C API 或完整 SDK 测试；若环境无 SDK，必须明确报告未运行 SDK 门禁。
 
 ## License
 
