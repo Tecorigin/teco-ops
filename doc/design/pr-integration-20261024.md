@@ -8,8 +8,10 @@ It does not claim that the official repository has merged any PR.
 ## Resolution and dependency order
 
 1. Keep #35's read-only key/value contiguous materialization for fused-QKV views.
-2. Keep #37's RMSNorm current-stream binding and alignment checks, then #53's
-   current-stream binding for the other Python entries. Keep one binding per entry.
+2. Use #53's current-stream binding for all six existing Python entries,
+   including `rms_norm_torch`. Keep #37's alignment checks and the bindings in
+   its two new entries, `rms_norm_out_torch` and `rms_norm_add_out_torch`.
+   Each entry should call `tecoopsSetStream` once after acquiring the handle.
 3. Combine #36's device metadata validation, #38's complete-output/empty allocation,
    #39's cumulative query entry, #42's explicit scale/plugin contract, and #47's
    rejection/status checks. These are one Python flash wrapper, not five wrappers.
