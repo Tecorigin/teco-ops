@@ -5,6 +5,7 @@ sys.path.append(os.path.split(os.path.realpath(__file__))[0] + "/../test_proto")
 import optest_pb2 as optest
 import tensor_pb2 as optest_tensor
 from google.protobuf import json_format
+from google.protobuf.message import DecodeError
 
 import numpy as np
 import json
@@ -161,6 +162,17 @@ def readNodeFrom(case_path):
     if case_path.endswith(".pb"):
         with open(case_path, "rb") as f:
             node.ParseFromString(f.read())
+        # Match parse_node.h: only an empty field 7 on legacy MSDA forward
+        # is a marker. A real RWKV7 operation (including FORWARD=0) has data.
+        params = node.tecokernel_param
+        if (node.op_name == "ms_deform_attn_forward" and params.HasField("rwkv7_param")
+                and not params.rwkv7_param.SerializePartialToString()
+                and not params.HasField("ms_deform_attn_forward_param")
+                and not params.HasField("ms_deform_attn_backward_param")):
+            params.ClearField("rwkv7_param")
+            params.ms_deform_attn_forward_param.SetInParent()
+        if not node.IsInitialized():
+            raise DecodeError("Missing required fields: " + ", ".join(node.FindInitializationErrors()))
     elif case_path.endswith(".prototxt"):
         tmp_pb_file = "./temp_{}.pb".format(str(abs(hash(case_path)))[0:6])
         proto2pb = os.path.split(os.path.realpath(__file__))[0] + "/prototxt2pb"

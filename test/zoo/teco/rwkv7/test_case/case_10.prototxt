@@ -1,0 +1,80 @@
+op_name: "rwkv7"
+tecokernel_param { rwkv7_param { operation: GATE_OUTPUTS } }
+
+input {
+  id: "w"
+  shape { dims: 8 dims: 64 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_HALF
+  ttype: TENSOR
+  random_data { seed: 31 lower_bound: -0.5 upper_bound: 0.5 distribution: UNIFORM }
+}
+
+input {
+  id: "a"
+  shape { dims: 8 dims: 64 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_HALF
+  ttype: TENSOR
+  random_data { seed: 32 lower_bound: -0.5 upper_bound: 0.5 distribution: UNIFORM }
+}
+
+input {
+  id: "v"
+  shape { dims: 8 dims: 64 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_HALF
+  ttype: TENSOR
+  random_data { seed: 33 lower_bound: -0.5 upper_bound: 0.5 distribution: UNIFORM }
+}
+
+input {
+  id: "w0"
+  shape { dims: 8 dims: 64 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_HALF
+  ttype: TENSOR
+  random_data { seed: 34 lower_bound: -0.5 upper_bound: 0.5 distribution: UNIFORM }
+}
+
+input {
+  id: "a0"
+  shape { dims: 8 dims: 64 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_HALF
+  ttype: TENSOR
+  random_data { seed: 35 lower_bound: -0.5 upper_bound: 0.5 distribution: UNIFORM }
+}
+
+input {
+  id: "v0"
+  shape { dims: 8 dims: 64 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_HALF
+  ttype: TENSOR
+  random_data { seed: 36 lower_bound: -0.5 upper_bound: 0.5 distribution: UNIFORM }
+}
+
+output {
+  id: "decay"
+  shape { dims: 8 dims: 64 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_HALF
+  ttype: TENSOR
+}
+
+output {
+  id: "alpha"
+  shape { dims: 8 dims: 64 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_HALF
+  ttype: TENSOR
+}
+
+output {
+  id: "gate"
+  shape { dims: 8 dims: 64 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_HALF
+  ttype: TENSOR
+}

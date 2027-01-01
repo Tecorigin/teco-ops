@@ -36,6 +36,7 @@ import tempfile
 
 TEST_RESULTS = []
 from contextlib import nullcontext
+from unittest.mock import patch
 import math
 import hashlib
 import importlib
@@ -193,7 +194,9 @@ def cpu_wrapper_contract():
                                                  submodule_search_locations=[str(root / "api/tecoops")])
     module = importlib.util.module_from_spec(spec)
     sys.modules[package] = module
-    spec.loader.exec_module(module)
+    # RWKV7 binds torch.ops at import time, before any device call.
+    with patch.object(torch.ops, "tecoops", native):
+        spec.loader.exec_module(module)
     v, shapes, loc, weights, _ = inputs(torch.float32, "overlap")
     try:
         module.ms_deform_attn(v, shapes, loc, weights)

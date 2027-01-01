@@ -48,6 +48,22 @@ Alternating real encoder/decoder FP32/FP16 and default/nondefault stream passed 
 
 Fixed seed1234 random-weight official 6encoder/6decoder transformer no_grad forward: grid 8.176868655/8.252117659/8.206105379s median8.206105379; candidate 3.733160698/3.732751320/3.733125958s median3.733125958. Three outputs pass unchanged atol/rtol2e-4 (max errors2.324581e-6/0/0), candidate repeated outputs bit-identical; peak allocated 3357.516->785.139MiB. This is an isolated inference probe, not pretrained detection, training throughput, or official accuracy; production training retains the differentiable grid path.
 
+## 旧版二进制测试用例
+
+`TecokernelParam` 的字段 7 保留给 RWKV7，MSDA 反向沿用 8，前向使用 9。
+已有 `.prototxt` 按字段名读取，无需修改。更新后请重新生成 protobuf 绑定并重新编译测试工具。
+
+对于旧版 `.pb`，测试框架、`pb2prototxt` 和 `tecoalNode.readNodeFrom` 会在读取时将
+`op_name` 为 `ms_deform_attn_forward` 的空字段 7 迁至字段 9，原文件保持不变。
+直接调用新版 protobuf 解析器会把旧字段 7 当作缺少 `operation` 的 RWKV7 参数。
+如需给这类调用方迁移文件，可在 `test/test_tools2` 目录用不同的输出路径另存：
+
+```python
+from tecoalNode import readNodeFrom, saveNodeTo
+
+saveNodeTo(readNodeFrom("legacy.pb"), "migrated.pb")
+```
+
 ## 集成边界（plugin 层未提供）
 
 本 PR 只覆盖 **C API / UAL / Python 绑定**三层；`teco/plugin/pluginMsDeformAttn*` 不存在，

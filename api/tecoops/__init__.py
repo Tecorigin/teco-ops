@@ -33,3 +33,23 @@ def ms_deform_attn(value, spatial_shapes, sampling_locations, attention_weights)
     No CPU fallback or gradient for spatial_shapes is provided.
     """
     return _MSDeformAttn.apply(value, spatial_shapes, sampling_locations, attention_weights)
+
+
+# The dispatcher records the mutable output and recurrent state arguments.
+rwkv7_forward = torch.ops.tecoops.rwkv7_forward
+rwkv7_decode = torch.ops.tecoops.rwkv7_decode
+rwkv7_mix = torch.ops.tecoops.rwkv7_mix
+rwkv7_prefill_mix = torch.ops.tecoops.rwkv7_prefill_mix
+rwkv7_prefill_channel_mix = torch.ops.tecoops.rwkv7_prefill_channel_mix
+rwkv7_adjust_kv = torch.ops.tecoops.rwkv7_adjust_kv
+rwkv7_prepare_kv = torch.ops.tecoops.rwkv7_prepare_kv
+rwkv7_time_mix_output = torch.ops.tecoops.rwkv7_time_mix_output
+rwkv7_ffn_pointwise = torch.ops.tecoops.rwkv7_ffn_pointwise
+rwkv7_gate_outputs = torch.ops.tecoops.rwkv7_gate_outputs
+
+__all__ += [
+    'rwkv7_forward', 'rwkv7_decode', 'rwkv7_mix', 'rwkv7_prefill_mix',
+    'rwkv7_prefill_channel_mix', 'rwkv7_adjust_kv',
+    'rwkv7_prepare_kv', 'rwkv7_time_mix_output', 'rwkv7_ffn_pointwise',
+    'rwkv7_gate_outputs',
+]

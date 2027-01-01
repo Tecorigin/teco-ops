@@ -9,6 +9,7 @@ import "tecokernel/reshape_and_cache.proto";
 import "tecokernel/rms_norm.proto";
 import "tecokernel/flash_attention.proto";
 import "tecokernel/causal_conv1d.proto";
+import "tecokernel/rwkv7.proto";
 import "tecokernel/ms_deform_attn_forward.proto";
 import "tecokernel/ms_deform_attn_backward.proto";
 
@@ -19,6 +20,8 @@ message TecokernelParam {
     optional RmsNormParam rms_norm_param                         = 4;
     optional FlashAttentionParam flash_attention_param           = 5;
     optional CausalConv1dParam causal_conv1d_param               = 6;
-    optional MsDeformAttnForwardParam ms_deform_attn_forward_param = 7;
+    optional Rwkv7Param rwkv7_param                             = 7;
     optional MsDeformAttnBackwardParam ms_deform_attn_backward_param = 8;
+    // Older MSDA forward cases used an empty field 7. See parse_node.h.
+    optional MsDeformAttnForwardParam ms_deform_attn_forward_param = 9;
 }
