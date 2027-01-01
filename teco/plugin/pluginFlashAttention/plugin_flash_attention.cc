@@ -68,7 +68,7 @@ class PluginFlashAttentionImpl : public AbstractPluginOp {
     void* k_cache_dev = ctx->GetInputDataPtr("k_cache");
     void* v_cache_dev = ctx->GetInputDataPtr("v_cache");
     void* block_table_dev = ctx->GetInputDataPtr("block_table");
-    void* q_seq_lens_dev = ctx->GetInputDataPtr("q_seq_lens");
+    void* cu_seqlens_q_dev = ctx->GetInputDataPtr("cu_seqlens_q");
     void* seqused_k_dev = ctx->GetInputDataPtr("seqused_k");
     void* out_dev = ctx->GetOutputDataPtr(0);
 
@@ -78,23 +78,31 @@ class PluginFlashAttentionImpl : public AbstractPluginOp {
     ctx->GetAttr("max_block_num", max_block_num);
 
     std::vector<int> q_shape, k_cache_shape, v_cache_shape, bt_shape;
-    std::vector<int> q_lens_shape, kv_lens_shape;
+    std::vector<int> cu_q_shape, kv_lens_shape;
     ctx->GetInputShape("q", q_shape);           // [total_tokens, num_heads, head_size]
     ctx->GetInputShape("k_cache", k_cache_shape); // [num_blocks, kv_heads, block_size, head_size]
+    ctx->GetInputShape("v_cache", v_cache_shape); // [num_blocks, kv_heads, block_size, head_size]
     ctx->GetInputShape("block_table", bt_shape); // [batch_size, block_table_dim]
-    ctx->GetInputShape("v_cache", v_cache_shape);
-    ctx->GetInputShape("q_seq_lens", q_lens_shape);
-    ctx->GetInputShape("seqused_k", kv_lens_shape);
+    ctx->GetInputShape("cu_seqlens_q", cu_q_shape); // [batch_size + 1]
+    ctx->GetInputShape("seqused_k", kv_lens_shape); // [batch_size]
+
     if (q_shape.size() != 3 || k_cache_shape.size() != 4 ||
-        v_cache_shape != k_cache_shape || bt_shape.size() != 2 ||
-        bt_shape[0] <= 0 || bt_shape[1] <= 0 ||
-        q_lens_shape != std::vector<int>{bt_shape[0]} ||
-        kv_lens_shape != std::vector<int>{bt_shape[0]} ||
-        q_shape[0] <= 0 || q_shape[1] <= 0 || q_shape[2] <= 0 ||
-        k_cache_shape[0] <= 0 || k_cache_shape[1] <= 0 || k_cache_shape[2] <= 0 ||
-        q_shape[2] != k_cache_shape[3] || q_shape[1] % k_cache_shape[1] != 0) {
-      throw std::runtime_error("plugin_flash_attention: incompatible input shapes; "
-                               "q_seq_lens and seqused_k must be [batch_size]");
+        v_cache_shape.size() != 4 || bt_shape.size() != 2 ||
+        cu_q_shape.size() != 1 || kv_lens_shape.size() != 1) {
+      throw std::runtime_error(
+          "plugin_flash_attention: expected q rank 3, cache rank 4, "
+          "block_table rank 2, cu_seqlens_q rank 1, and seqused_k rank 1");
+    }
+    if (bt_shape[0] <= 0 || bt_shape[1] <= 0 ||
+        cu_q_shape[0] != bt_shape[0] + 1 ||
+        kv_lens_shape[0] != bt_shape[0] || q_shape[0] <= 0 ||
+        q_shape[1] <= 0 || q_shape[2] <= 0 ||
+        k_cache_shape[0] <= 0 || k_cache_shape[1] <= 0 ||
+        k_cache_shape[2] <= 0 || q_shape[2] != k_cache_shape[3] ||
+        v_cache_shape != k_cache_shape || q_shape[1] % k_cache_shape[1] != 0) {
+      throw std::runtime_error(
+          "plugin_flash_attention: incompatible shapes; cu_seqlens_q must "
+          "be [batch_size + 1] and seqused_k must be [batch_size]");
     }
 
     sdaaStream_t stream = ctx->GetStream();
@@ -110,6 +118,16 @@ class PluginFlashAttentionImpl : public AbstractPluginOp {
       tecoopsSetTensorNdDescriptor(desc, dtype, shape.size(), shape.data(), nullptr);
     };
 
+    // Descriptor <-> host-side argument mapping (ual/args/flash_attention_args.h):
+    //   blockTableDesc <- block_table  [batch_size, block_table_dim]   int32
+    //   qDataDesc      <- q            [total_q, num_heads, head_size] half
+    //   kCacheDesc     <- k_cache      [num_blocks, kv_heads, block_size,
+    //                                   head_size]                    half
+    //   vCacheDesc     <- v_cache      same layout as k_cache           half
+    //   oDataDesc      <- output       same shape/dtype as q            half
+    // Every shape comes from GetInputShape() instead of being derived from the
+    // attrs, so a graph whose cache shapes disagree with max_block_num still
+    // gets descriptors that describe the tensors actually bound to the op.
     tecoopsTensorDescriptor_t blockTableDesc, qDataDesc, kCacheDesc, vCacheDesc, oDataDesc;
     make_desc(blockTableDesc, TECOOPS_DATA_INT32, bt_shape);
     make_desc(qDataDesc, TECOOPS_DATA_HALF, q_shape);
@@ -117,18 +135,22 @@ class PluginFlashAttentionImpl : public AbstractPluginOp {
     make_desc(vCacheDesc, TECOOPS_DATA_HALF, v_cache_shape);
     make_desc(oDataDesc, TECOOPS_DATA_HALF, q_shape);
 
-    const auto status = tecoopsFlashAttention(handle,
-                          static_cast<int>(max_seqlen_q),
-                          static_cast<int>(max_seqlen_k),
-                          static_cast<int>(max_block_num),
-                          static_cast<const int*>(q_seq_lens_dev),
-                          static_cast<const int*>(seqused_k_dev),
-                          blockTableDesc, static_cast<const void*>(block_table_dev),
-                          qDataDesc, static_cast<const void*>(q_dev),
-                          kCacheDesc, static_cast<const void*>(k_cache_dev),
-                          vCacheDesc, static_cast<const void*>(v_cache_dev),
-                          oDataDesc, out_dev,
-                          /*workspace=*/nullptr);
+    // Shared helper with the Python binding
+    // (api/torch_ext.cpp::flash_attn_varlen_func_torch): both layers use this
+    // single C entry, so the device-side q-length derivation lives in one place.
+    const tecoopsStatus_t status = tecoopsFlashAttentionCuSeqlensQ(
+        handle,
+        static_cast<int>(max_seqlen_q),
+        static_cast<int>(max_seqlen_k),
+        static_cast<int>(max_block_num),
+        static_cast<const int*>(cu_seqlens_q_dev),
+        static_cast<const int*>(seqused_k_dev),
+        blockTableDesc, static_cast<const void*>(block_table_dev),
+        qDataDesc, static_cast<const void*>(q_dev),
+        kCacheDesc, static_cast<const void*>(k_cache_dev),
+        vCacheDesc, static_cast<const void*>(v_cache_dev),
+        oDataDesc, out_dev,
+        /*workspace=*/nullptr);
 
     tecoopsDestroyTensorDescriptor(blockTableDesc);
     tecoopsDestroyTensorDescriptor(qDataDesc);
@@ -138,8 +160,10 @@ class PluginFlashAttentionImpl : public AbstractPluginOp {
 
     tecoopsDestroy(handle);
     if (status != TECOOPS_STATUS_SUCCESS) {
-      throw std::runtime_error("plugin_flash_attention rejected parameters (status " +
-                               std::to_string(static_cast<int>(status)) + ")");
+      throw std::runtime_error(
+          "plugin_flash_attention: teco-ops launch failed (status=" +
+          std::to_string(static_cast<int>(status)) + ": " +
+          tecoopsGetErrorString(status) + ")");
     }
   }
 };
@@ -159,9 +183,9 @@ PLUGIN_REGISTER_OP("plugin_flash_attention")
     .Input("block_table")
     .Type("Tensor")
     .Desc("Block table: [batch_size, block_table_dim]")
-    .Input("q_seq_lens")
+    .Input("cu_seqlens_q")
     .Type("Tensor")
-    .Desc("Q seq lengths per batch, not cumulative: [batch_size]")
+    .Desc("Cumulative Q seq lens: [batch_size + 1]; converted on device")
     .Input("seqused_k")
     .Type("Tensor")
     .Desc("KV seq used per batch: [batch_size]")

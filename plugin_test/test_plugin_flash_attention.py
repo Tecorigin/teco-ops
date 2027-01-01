@@ -36,27 +36,43 @@ from tvm.contrib.teco_infer_dyn import dyn
 from onnx import helper, TensorProto
 import tvm
 
-# The low-level plugin consumes per-sequence query lengths, as the C API does.
+PLUGIN_INPUTS = (
+    "q", "k_cache", "v_cache", "block_table", "cu_seqlens_q", "seqused_k"
+)
+
+# Register op once at module level
 try:
     plugins.register_op(
         op_name="plugin_flash_attention",
-        inputs=["q", "k_cache", "v_cache", "block_table", "q_seq_lens", "seqused_k"],
+        inputs=list(PLUGIN_INPUTS),
         attrs={"max_seqlen_q": "int", "max_seqlen_k": "int", "max_block_num": "int"}
     )
 except AssertionError:
     pass  # already registered
 
 
+def assert_canonical_plugin_contract():
+    """Keep the plugin input name and order aligned with the CumulativeQ ABI."""
+    assert PLUGIN_INPUTS[4] == "cu_seqlens_q"
+    assert PLUGIN_INPUTS[-1] == "seqused_k"
+
+
 def create_plugin_onnx_model(input_shapes, attributes):
-    """Build a plugin node whose q_seq_lens input contains actual lengths."""
+    """Build ONNX model with plugin_flash_attention node."""
+    input_names = list(input_shapes.keys())
     inputs = []
     for name, shape in input_shapes.items():
-        dtype = TensorProto.INT32 if name in ("block_table", "q_seq_lens", "seqused_k") else TensorProto.FLOAT16
+        dtype = TensorProto.INT32 if name in ("block_table", "cu_seqlens_q", "seqused_k") else TensorProto.FLOAT16
         inputs.append(helper.make_tensor_value_info(name, dtype, shape))
     output = helper.make_tensor_value_info("output", TensorProto.FLOAT16, input_shapes["q"])
+
     node = helper.make_node(
-        "plugin_flash_attention", list(input_shapes), ["output"],
-        **attributes, domain="my_custom_ops", version=1
+        "plugin_flash_attention",
+        input_names,
+        ["output"],
+        **attributes,
+        domain="my_custom_ops",
+        version=1
     )
     graph = helper.make_graph([node], "plugin_flash_attention", inputs, [output])
     model = helper.make_model(graph)
@@ -90,7 +106,7 @@ def _make_inputs(q_lens, kv_lens, seed, head_size=64, block_size=32):
             count = min(block_size, length - start)
             kc[physical, :, :count, :] = key[start:start + count].transpose(1, 0, 2)
             vc[physical, :, :count, :] = value[start:start + count].transpose(1, 0, 2)
-    arrays = [q, kc, vc, bt, np.array(q_lens, dtype=np.int32), np.array(kv_lens, dtype=np.int32)]
+    arrays = [q, kc, vc, bt, np.cumsum([0, *q_lens], dtype=np.int32), np.array(kv_lens, dtype=np.int32)]
     return arrays, dense_k, dense_v
 
 
@@ -116,8 +132,7 @@ def _reference(q, dense_k, dense_v, q_lens):
 
 def _run_case(name, q_lens, kv_lens, seed):
     arrays, dense_k, dense_v = _make_inputs(q_lens, kv_lens, seed)
-    names = ["q", "k_cache", "v_cache", "block_table", "q_seq_lens", "seqused_k"]
-    shapes = {key: value.shape for key, value in zip(names, arrays)}
+    shapes = {key: value.shape for key, value in zip(PLUGIN_INPUTS, arrays)}
     model = create_plugin_onnx_model(shapes, {
         "max_seqlen_q": max(q_lens), "max_seqlen_k": max(kv_lens),
         "max_block_num": arrays[1].shape[0],
@@ -154,6 +169,10 @@ def test_mixed_batch():
     _run_case("mixed_batch", [1, 32], [128, 64], 45)
 
 
+def test_irregular_q_lens():
+    _run_case("irregular", [1, 3, 2], [32, 63, 64], 47)
+
+
 def test_unsupported_config():
     """Require direct C API status 6 + untouched output, then SDK rejection.
 
@@ -167,8 +186,7 @@ def test_unsupported_config():
     all_ok = True
     for name, q_lens, kv_lens, head_size, block_size in cases:
         arrays, _, _ = _make_inputs(q_lens, kv_lens, seed=123, head_size=head_size, block_size=block_size)
-        names = ["q", "k_cache", "v_cache", "block_table", "q_seq_lens", "seqused_k"]
-        shapes = {key: value.shape for key, value in zip(names, arrays)}
+        shapes = {key: value.shape for key, value in zip(PLUGIN_INPUTS, arrays)}
         model = create_plugin_onnx_model(shapes, {
             "max_seqlen_q": max(q_lens), "max_seqlen_k": max(kv_lens),
             "max_block_num": arrays[1].shape[0],
@@ -202,11 +220,13 @@ def test_unsupported_config():
 
 
 if __name__ == "__main__":
+    assert_canonical_plugin_contract()
     print("plugin_flash_attention numerical tests (block_size=32)")
     test_prefill()
     test_decode()
     test_chunked_prefill()
     test_mixed_batch()
+    test_irregular_q_lens()
     print("ALL NUMERICAL TESTS PASSED")
 
     print("-" * 60)

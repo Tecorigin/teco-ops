@@ -87,7 +87,12 @@ tecoops.flash_attn_varlen_func(
 
 ### 参数信息
 
-tecoopsFlashAttention参数信息
+`tecoopsFlashAttention` 接收每 batch 的 query 长度；累计入口
+`tecoopsFlashAttentionCuSeqlensQ`（插件与 Python 绑定共用）使用相同参数顺序，将 `q_seq_lens`
+替换为累计偏移 `cu_seqlens_q`。两种入口的长度元数据都必须是设备端
+`int32` 指针，不能传入主机地址；其他张量描述符和参数保持一致。
+累计入口直接在设备端计算 `cu_seqlens_q[b + 1] - cu_seqlens_q[b]`，
+不会把累计偏移当作每 batch 的长度，也不进行主机往返拷贝。
 
 | 参数           | 输入/输出 | 主机端/设备端 | 说明                                                               |
 | -------------- | --------- | ------------- | ------------------------------------------------------------------ |
@@ -95,8 +100,9 @@ tecoopsFlashAttention参数信息
 | max_seqlen_q   | 输入      | 主机端        | 最大 query 序列长度                                                |
 | max_seqlen_k   | 输入      | 主机端        | 最大 KV 序列长度                                                   |
 | max_block_num  | 输入      | 主机端        | KV cache 中最大 block 数量                                         |
-| q_seq_lens     | 输入      | 主机端        | 每 batch 的 query 长度，`[batch_size]`                           |
-| kv_seq_lens    | 输入      | 主机端        | 每 batch 的 KV 长度，`[batch_size]`                              |
+| q_seq_lens     | 输入      | 设备端        | 每 batch 的 query 长度，`[batch_size]`                           |
+| cu_seqlens_q   | 输入      | 设备端        | 仅累计入口：`[batch_size + 1]` int32，`[0, ..., total_q]`；替代 `q_seq_lens` |
+| kv_seq_lens    | 输入      | 设备端        | 每 batch 的 KV 长度，`[batch_size]`                              |
 | blockTableDesc | 输入      | 主机端        | block table 描述符                                                 |
 | blockTable     | 输入      | 设备端        | block id 映射表，`[batch_size, block_table_dim]` int32           |
 | qDataDesc      | 输入      | 主机端        | Q 数据描述符                                                       |
@@ -141,11 +147,8 @@ ALGO0 至少分配 `1152 * size_per_head + 27136` 字节 SPM（另加 block tabl
 声明、算法表条目与分发下标，并让分发下标在取表前做 `[0, count)` 一致性检查，
 避免出现“表项缺失但下标有效”的静默越界。
 
-Plugin 的第五个输入现在明确为 `q_seq_lens: int32[batch_size]`，例如两条 query
-长度为 1 和 32 时传 `[1, 32]`。旧名称 `cu_seqlens_q` 与实现所需的实际长度不符，
-原实现把累计值直接交给 kernel，未做差分，不能正确执行旧累计格式的图。
-旧图调用方需先将累计长度差分为实际长度，并改接 `q_seq_lens`；此修复不宣称旧图兼容。
-PyTorch API 仍接收 `cu_seqlens_q`，由其已有绑定负责转换。
+Plugin 与 PyTorch 共用 `tecoopsFlashAttentionCuSeqlensQ`。两条 query 长度为 1 和 32 时，
+第五个输入传累计偏移 `[0, 1, 33]`。旧图的升级步骤见 [插件文档](../README_PLUGIN.md)。
 
 ### 破坏性行为变更（Release Note 措辞）
 
@@ -231,7 +234,7 @@ PyTorch API 仍接收 `cu_seqlens_q`，由其已有绑定负责转换。
 
 `Enqueue()` 调用 C API；不支持的派发配置返回
 `TECOOPS_STATUS_NOT_SUPPORTED`（6），插件释放 descriptor 后抛出
-`std::runtime_error("plugin_flash_attention rejected parameters (status 6)")`。
+带有 `status=6` 和错误描述的 `std::runtime_error`。
 
 负例测试分别验证两层，不能把它们的输出缓冲语义混用：
 
@@ -264,6 +267,7 @@ PyTorch API 仍接收 `cu_seqlens_q`，由其已有绑定负责转换。
 | vCache        | float16  | `[max_block, num_kv_heads, block_size, head_size]` | Array    |
 | blockTable    | int32    | `[batch_size, block_table_dim]`                    | Array    |
 | q_seq_lens    | int32    | `[batch_size]`                                     | Array    |
+| cu_seqlens_q  | int32    | `[batch_size + 1]`（仅累计入口）                    | Array    |
 | kv_seq_lens   | int32    | `[batch_size]`                                     | Array    |
 | oData         | float16  | `[total_q, num_heads, head_size]`                  | Array    |
 | workspace     | void*    | 标量                                                 | -        |
@@ -372,3 +376,25 @@ tecoops.flash_attn_varlen_func(
     seqused_k=seqused_k, causal=True, block_table=block_table, out=out,
 )
 ```
+
+## 插件长度契约（`q_seq_lens` / `kv_seq_lens`）
+
+- C ABI 的 `q_seq_lens` / `kv_seq_lens` 是**设备端** `int32` 指针，语义为**每个 batch 的实际长度**
+  （`[batch]`），不是前缀和。把主机地址直接传给 C API 不受支持：它们会被当作设备地址读取，
+  调用方必须自行把长度张量放到设备端。
+- 插件入口（`teco/plugin/pluginFlashAttention/`）接受的是**累计长度** `cu_seqlens_q: [batch+1]`，
+  将其直接传给累计入口，由 kernel 在设备端做差分。
+- 该累计入口由插件与 Python 绑定（`api/torch_ext.cpp::flash_attn_varlen_func_torch`）**共用**：
+  两层都把设备端 `cu_seqlens_q` 直接交给它，由 kernel 在设备端派生长度，不存在第二份主机端转换实现。
+
+### Plugin 注册约定
+
+`plugin_flash_attention` 的第 5 个输入固定命名为 `cu_seqlens_q`，形状为
+`[batch_size + 1]`，第 6 个输入 `seqused_k` 的形状为 `[batch_size]`。
+同名 plugin 不能同时把第 5 个输入解释成 `q_seq_lens`，因为输入名称和顺序属于
+Relay / ONNX 的算子契约。
+
+需要迁移旧 plugin 图时，应把适配层输入从 `q_seq_lens` 改成
+`cu_seqlens_q`，并调用 `tecoopsFlashAttentionCuSeqlensQ`。旧 C ABI
+`tecoopsFlashAttention` 仍保留给直接调用者，继续接受 `[batch_size]` 的
+`q_seq_lens`，不会改变已有 C 调用者的二进制契约。

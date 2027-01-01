@@ -73,10 +73,10 @@ def run_flash(core, arrays, gid=0):
             dims = (C.c_int * x.ndim)(*x.shape)
             checked(lib.tecoopsSetTensorNdDescriptor(d, 4 if x.dtype == np.int32 else 1,
                                                      x.ndim, dims, None))
-        fn = lib.tecoopsFlashAttention
+        fn = lib.tecoopsFlashAttentionCuSeqlensQ
         fn.argtypes = [ptr, C.c_int, C.c_int, C.c_int] + [ptr] * 13
-        # This plugin passes one query length per sequence, not offsets.
-        args = [handle, int(max(host[4])), int(max(host[5])), int(host[1].shape[0])]
+        # max_seqlen_q counts tokens in the longest sequence, not the batch.
+        args = [handle, int(np.diff(host[4]).max()), int(max(host[5])), int(host[1].shape[0])]
         args += [allocations[4], allocations[5], descriptors[0], allocations[3],
                  descriptors[1], allocations[0], descriptors[2], allocations[1],
                  descriptors[3], allocations[2], descriptors[4], allocations[6], None]
@@ -101,7 +101,7 @@ def check_unsupported(core, gid=0):
                   np.zeros((1, 4, block_size, head_size), dtype=np.float16),
                   np.zeros((1, 4, block_size, head_size), dtype=np.float16),
                   np.zeros((1, 1), dtype=np.int32),
-                  np.array([32], dtype=np.int32),
+                  np.array([0, 32], dtype=np.int32),
                   np.array([block_size], dtype=np.int32)]
         status, out = run_flash(core, arrays, gid=gid)
         assert status == 6, f"head={head_size}, block={block_size}: expected status 6, got {status}"

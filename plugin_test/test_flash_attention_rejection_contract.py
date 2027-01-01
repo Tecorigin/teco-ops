@@ -82,6 +82,10 @@ class RejectionContractTest(unittest.TestCase):
             with patch("flash_attention_c_api.run_flash", return_value=(6, np.full(8, 7.0))) as run:
                 check_unsupported(path)
                 self.assertEqual(run.call_count, 2)
+                for call in run.call_args_list:
+                    arrays = call.args[1]
+                    np.testing.assert_array_equal(arrays[4], [0, arrays[0].shape[0]])
+                    self.assertEqual(arrays[4].dtype, np.int32)
             for result in ((0, np.full(8, 7.0)), (6, np.zeros(8))):
                 with self.subTest(result=result[0]), patch(
                     "flash_attention_c_api.run_flash", return_value=result
