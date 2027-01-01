@@ -247,3 +247,15 @@ tecoops.flash_attn_varlen_func(
   并在设备端完成差分/转换后再进入 C API；这是插件自身的 ABI，不改变 C API 的上述契约。
 - 该累计入口由插件与 Python 绑定（`api/torch_ext.cpp::flash_attn_varlen_func_torch`）**共用**：
   两层都把设备端 `cu_seqlens_q` 直接交给它，由 kernel 在设备端派生长度，不存在第二份主机端转换实现。
+
+### Plugin 注册约定
+
+`plugin_flash_attention` 的第 5 个输入固定命名为 `cu_seqlens_q`，形状为
+`[batch_size + 1]`，第 6 个输入 `seqused_k` 的形状为 `[batch_size]`。
+同名 plugin 不能同时把第 5 个输入解释成 `q_seq_lens`，因为输入名称和顺序属于
+Relay / ONNX 的算子契约。
+
+需要迁移旧 plugin 图时，应把适配层输入从 `q_seq_lens` 改成
+`cu_seqlens_q`，并调用 `tecoopsFlashAttentionCuSeqlensQ`。旧 C ABI
+`tecoopsFlashAttention` 仍保留给直接调用者，继续接受 `[batch_size]` 的
+`q_seq_lens`，不会改变已有 C 调用者的二进制契约。

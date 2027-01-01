@@ -135,6 +135,8 @@ tecoopsStatus_t tecoopsFlashAttention(tecoopsHandle_t handle,
                                       const void *vCache,
                                       const tecoopsTensorDescriptor_t oDataDesc,
                                       void *oData, void *workspace) {
+    // Keep the historical per-batch q_seq_lens ABI intact. New plugin callers
+    // should use tecoopsFlashAttentionCuSeqlensQ below.
     return tecoopsFlashAttentionImpl(
         handle, max_seqlen_q, max_seqlen_k, max_block_num, q_seq_lens,
         kv_seq_lens, 0, blockTableDesc, blockTable, qDataDesc, qData,

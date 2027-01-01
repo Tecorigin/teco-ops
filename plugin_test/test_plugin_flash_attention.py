@@ -33,15 +33,25 @@ from onnx import helper, TensorProto
 import tvm
 from tvm import relay
 
+PLUGIN_INPUTS = (
+    "q", "k_cache", "v_cache", "block_table", "cu_seqlens_q", "seqused_k"
+)
+
 # Register op once at module level
 try:
     plugins.register_op(
         op_name="plugin_flash_attention",
-        inputs=["q", "k_cache", "v_cache", "block_table", "cu_seqlens_q", "seqused_k"],
+        inputs=list(PLUGIN_INPUTS),
         attrs={"max_seqlen_q": "int", "max_seqlen_k": "int", "max_block_num": "int"}
     )
 except AssertionError:
     pass  # already registered
+
+
+def assert_canonical_plugin_contract():
+    """Keep the plugin input name and order aligned with the CumulativeQ ABI."""
+    assert PLUGIN_INPUTS[4] == "cu_seqlens_q"
+    assert PLUGIN_INPUTS[-1] == "seqused_k"
 
 
 def create_plugin_onnx_model(input_shapes, attributes):
@@ -357,6 +367,7 @@ def test_irregular_q_lens():
 
 
 if __name__ == "__main__":
+    assert_canonical_plugin_contract()
     print("=" * 60)
     print("plugin_flash_attention Test Suite")
     print("=" * 60)

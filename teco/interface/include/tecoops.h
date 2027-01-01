@@ -153,6 +153,7 @@ tecoopsStatus_t tecoopsRmsNorm(
     int hidden_size,
     float eps);
 
+// Legacy C ABI. q_seq_lens contains one query length per batch item.
 tecoopsStatus_t tecoopsFlashAttention(tecoopsHandle_t handle,
                                       int max_seqlen_q, int max_seqlen_k,
                                       int max_block_num, const int *q_seq_lens,
@@ -168,8 +169,8 @@ tecoopsStatus_t tecoopsFlashAttention(tecoopsHandle_t handle,
                                       const tecoopsTensorDescriptor_t oDataDesc,
                                       void *oData, void *workspace);
 
-// Variant used by inference plugins whose q metadata is cumulative
-// cu_seqlens_q=[0, ..., total_tokens]. The pointer remains device-resident;
+// Canonical cumulative-length entry used by inference plugins and the Python
+// binding. cu_seqlens_q=[0, ..., total_tokens] remains device-resident, and
 // the UAL kernel derives per-batch lengths without a host round-trip.
 tecoopsStatus_t tecoopsFlashAttentionCuSeqlensQ(
     tecoopsHandle_t handle,
