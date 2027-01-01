@@ -44,11 +44,22 @@ The four public entries delegate to one internal host implementation:
 | `tecoopsFlashAttentionCuSeqlensQWithScale` | cumulative `[batch+1]` | explicit |
 
 The Python wrapper validates rank/minimum length, pins the current stream and calls
-`CuSeqlensQWithScale` directly with device metadata. The plugin's ONNX input is
-explicitly **per-sequence `q_seq_lens`**; it calls the legacy or scaled per-sequence
-entry. Passing `[0,L]` to a per-sequence entry is invalid metadata, not a prefill
-special case. The kernel decodes metadata at entry without a backend-selection
-branch in the arithmetic loop. Keep #47's output sentinel/status tests and release
+`CuSeqlensQWithScale` directly with device metadata.
+
+The October notes specified per-sequence `q_seq_lens` for the plugin.
+When merging #39, #47 and #42, keep the ONNX inputs `cu_seqlens_q: int32[batch+1]`
+(cumulative query offsets starting at zero) and `seqused_k: int32[batch]`
+(KV lengths).
+The plugin calls `tecoopsFlashAttentionCuSeqlensQ` for the default scale and
+`tecoopsFlashAttentionCuSeqlensQWithScale` for an explicit scale. The kernel
+derives each query length from adjacent offsets at entry, keeping the metadata
+format check outside the arithmetic loop.
+
+Callers of the per-sequence C entries still supply one length per sequence.
+For example, a single prefill of length `L` takes `[L]` there and `[0, L]` at
+the cumulative entries.
+
+Keep #47's output sentinel/status tests and release
 descriptors before throwing a Python error.
 
 ## Tested merged artifact
