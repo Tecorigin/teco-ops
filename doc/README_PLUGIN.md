@@ -12,6 +12,22 @@ Plugin 算子的工作流程如下：
 
 编译产物为 `libteco_ops_plugin.so`（算子核心库）和 `libTecoInferPlugin.so`（Plugin 算子库，链接 `libteco_ops_plugin.so`），与普通算子库 `libteco_ops.so` 分离构建。
 
+## FlashAttention 旧图升级（ONNX 节点 version=1）
+
+第五个输入 `cu_seqlens_q` 为设备端 int32 累计偏移，形状为 `[batch+1]`。
+第六个输入 `seqused_k` 仍是每条序列的 KV 长度，形状为 `[batch]`。
+节点版本号无法区分这两种 query 输入。迁移前请先核对图的输入名称、顺序和形状。
+
+1. 已提供累计偏移的图保留原输入。若图提供 `q_seq_lens: [batch]`，在导出端加前导零并计算前缀和。
+   例如长度 `[1, 32]` 对应偏移 `[0, 1, 33]`，最后一项应等于 `q.shape[0]`。
+2. 同步更新图、节点和运行时 feed 的第五个输入名称与形状，重新导出并构建推理引擎。
+3. 用混合 decode 和 prefill 的样例核对输出。插件和 Python 绑定都由 kernel 在设备端差分。
+   直接调用 `tecoopsFlashAttention` 的旧 C 调用方仍传逐序列长度。
+
+如果启用了可选的缩放属性，导出端还需提供 `has_softmax_scale`（int）和
+`softmax_scale`（float）。默认缩放使用 `0, 0.0`，显式零缩放使用 `1, 0.0`。
+两种路径的累计偏移输入保持一致。
+
 ## 环境要求
 
 **必需依赖：**
@@ -393,6 +409,46 @@ export LD_LIBRARY_PATH=<lib_path>:${LD_LIBRARY_PATH}
 1. 在 `from_onnx` 之前调用 `plugins.register_op()`
 2. ONNX 模型节点指定了 `domain="my_custom_ops"`
 3. 模型添加了 `helper.make_opsetid("my_custom_ops", 1)`
+
+## Flash attention 拒绝路径复核
+
+真实设备 C API 探针不依赖 TVM/TecoInference。先加载厂商 SDK 环境，使用已安装
+并经 `/proc/self/maps` 核对的同一 `.so`，在团队共享设备锁内执行：
+
+```bash
+source /opt/tecoai/setvars.sh
+# WITH_TORCH builds may link libtorch.so; use this vendor Python's existing libs.
+export LD_LIBRARY_PATH=/home/py312/lib/python3.12/site-packages/torch/lib:${LD_LIBRARY_PATH:-}
+/home/py312/bin/python plugin_test/flash_attention_c_api.py \
+    --core /absolute/path/to/libteco_ops_plugin.so --gid 0
+```
+
+`--gid` 为当前可见设备序号（默认 0）。两条负例为 `head_size=48` 和
+`block_size=64`；每条必须返回 status 6 且探针自己分配的设备输出哨兵 7.0
+逐元素不变，输出记录库路径、SHA256 与断言结果。缺库或断言失败非零退出。
+
+完整 SDK 测试（需要 TVM、TecoInference 和 ONNX，同样须协调设备锁）：
+
+```bash
+/home/py312/bin/python plugin_test/test_plugin_flash_attention.py
+```
+
+它保留四条数值正例与 mapped C API 的 status/sentinel 硬断言。SDK 自身只断言
+拒绝运行及可读的 status 6；若 SDK 把异常文本抹为 `std::exception`，明确标记
+SDK 状态不可读，依赖先通过的 C API 检查。SDK `set_output/get_output` 未证明
+返回同一 buffer，故不宣称 SDK sentinel untouched。失败后打印可读 SDK 输出的
+`min/max/mean/std/first8`，仅作诊断，不能据此认定 fallback 或重新分配。
+
+无设备 mock 契约回归（只依赖 NumPy，不加载 SDK/runtime）：
+
+```bash
+/home/py312/bin/python -m unittest discover -s plugin_test \
+    -p test_flash_attention_rejection_contract.py -v
+```
+
+mock 检查 SDK 成功/错误状态/无关异常仍被拒绝，输出重新分配或不可读不会被
+误判为 C API 写坏输出，并检查 C API 状态或哨兵失败仍硬失败。它不替代真实
+C API 或完整 SDK 测试；若环境无 SDK，必须明确报告未运行 SDK 门禁。
 
 ## License
 

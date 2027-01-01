@@ -27,6 +27,8 @@
 // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+#include <cmath>
+#include <limits>
 #include <torch/extension.h>
 #include <torch_sdaa/sdaa_extension.h>
 
@@ -112,18 +114,13 @@ void flash_attn_varlen_func_torch(
     bool return_softmax_lse,
     torch::Tensor out) {
 
-    int batch_size = seqused_k.size(0);
-    int max_block_num = k.size(0);
+    const double max_scale = std::numeric_limits<float>::max();
+    TORCH_CHECK(std::isfinite(softmax_scale) &&
+                softmax_scale >= -max_scale && softmax_scale <= max_scale,
+                "softmax_scale must be finite and representable as float32");
+    const float scale = static_cast<float>(softmax_scale);
 
-    // parse q_seq_lens
-    auto cu_seqlens_q_cpu = cu_seqlens_q.cpu();
-    auto cu_ptr = cu_seqlens_q_cpu.data_ptr<int>();
-    auto q_lens_cpu = torch::empty({batch_size}, torch::kInt32);
-    auto ql_cpu_ptr = q_lens_cpu.data_ptr<int>();
-    for (int b = 0; b < batch_size; b++) {
-        ql_cpu_ptr[b] = cu_ptr[b + 1] - cu_ptr[b];
-    }
-    auto q_lens = q_lens_cpu.to("sdaa");
+    int max_block_num = k.size(0);
 
     if (!out.defined()) {
         out = torch::zeros_like(q);
@@ -147,9 +144,10 @@ void flash_attn_varlen_func_torch(
     make_desc(vCacheDesc, TECOOPS_DATA_HALF, v);
     make_desc(oDataDesc, TECOOPS_DATA_HALF, out);
 
-    tecoopsFlashAttention(handle,
-                          max_seqlen_q, max_seqlen_k, max_block_num,
-                          (const int*)q_lens.data_ptr(), (const int *)seqused_k.data_ptr(),
+    // Pass the device offsets through unchanged, just as the plugin does.
+    const auto status = tecoopsFlashAttentionCuSeqlensQWithScale(handle,
+                          max_seqlen_q, max_seqlen_k, max_block_num, scale,
+                          (const int*)cu_seqlens_q.data_ptr(), (const int *)seqused_k.data_ptr(),
                           blockTableDesc, block_table.data_ptr(),
                           qDataDesc, q.data_ptr(),
                           kCacheDesc, k.data_ptr(),
@@ -162,6 +160,9 @@ void flash_attn_varlen_func_torch(
     tecoopsDestroyTensorDescriptor(kCacheDesc);
     tecoopsDestroyTensorDescriptor(vCacheDesc);
     tecoopsDestroyTensorDescriptor(oDataDesc);
+    TORCH_CHECK(status == TECOOPS_STATUS_SUCCESS,
+                "flash_attn_varlen_func rejected parameters (status ",
+                static_cast<int>(status), ")");
 }
 
 void causal_conv1d_fn_torch(
