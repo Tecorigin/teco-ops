@@ -26,6 +26,7 @@
 #include <functional>
 #include <string>
 #include "case/parser.h"
+#include "test_proto/parse_node.h"
 
 namespace optest {
 
@@ -653,7 +654,7 @@ bool Parser::common_threshold() {
 }
 
 bool Parser::readMessageFromFile(const std::string &filename, testpt::Node *proto) {
-    std::ifstream fin(filename, std::ios::in);
+    std::ifstream fin(filename, std::ios::in | std::ios::binary);
     if (!fin.is_open()) {
         ALLOG(ERROR) << "File not found: " << filename;
         fin.close();
@@ -665,9 +666,7 @@ bool Parser::readMessageFromFile(const std::string &filename, testpt::Node *prot
     if (filename.find(".prototxt") != std::string::npos) {
         status = google::protobuf::TextFormat::Parse(&input, proto);
     } else if (filename.find(".pb") != std::string::npos) {
-        google::protobuf::io::CodedInputStream coded_input(&input);
-        coded_input.SetTotalBytesLimit(INT_MAX);
-        status = proto->ParseFromCodedStream(&coded_input);
+        status = testpt::parseBinaryNode(&input, proto);
     }
     fin.close();
     return status;

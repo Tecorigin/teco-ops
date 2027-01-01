@@ -33,11 +33,10 @@
 #include <fcntl.h>
 #include <google/protobuf/text_format.h>
 #include <google/protobuf/io/zero_copy_stream_impl.h>
-#include <google/protobuf/io/coded_stream.h>
 #include <iostream>
 #include <vector>
 #include <string>
-#include "optest.pb.h"
+#include "parse_node.h"
 
 void usage() {
   std::cout << "Usage:" << std::endl;
@@ -96,28 +95,18 @@ bool isFile(std::string dir) {
 }
 
 // read in pb.
-bool readIn(const std::string &filename, google::protobuf::Message *proto) {
+bool readIn(const std::string &filename, testpt::Node *proto) {
   std::string ext_pattern = ".pb";
   std::string ext = filename.substr(filename.length() - ext_pattern.length(), filename.length());
   if (ext == ext_pattern) {
     int fd = open(filename.c_str(), O_RDONLY);
     if (fd == -1) {
-      close(fd);
       std::cout << "File not found: " << filename << std::endl;
       return false;
     }
-    google::protobuf::io::FileInputStream *input = new google::protobuf::io::FileInputStream(fd);
-    google::protobuf::io::CodedInputStream *coded_stream =
-        new google::protobuf::io::CodedInputStream(input);
-    // Total bytes hard limit / warning limit are set to 1GB and 512MB, as same as TensorFlow.
-    coded_stream->SetTotalBytesLimit(INT_MAX, 512LL << 20);
-    proto->ParseFromCodedStream(coded_stream);
-
-    delete input;
-    delete coded_stream;
-    close(fd);
-
-    return true;
+    google::protobuf::io::FileInputStream input(fd);
+    input.SetCloseOnDelete(true);
+    return testpt::parseBinaryNode(&input, proto);
   } else {
     std::cout << "Can't parse this file: " << filename << std::endl;
     return false;
@@ -151,12 +140,14 @@ void makeDir(std::string path) {
   }
 }
 
-void dumpProto(std::string src, std::string dst) {
-  auto proto_node = new optest::Node;
+bool dumpProto(std::string src, std::string dst) {
+  testpt::Node node;
   std::cout << src << " => " << dst << std::endl;
-  readIn(src, proto_node);
-  writeTo(proto_node, dst);
-  delete proto_node;
+  if (!readIn(src, &node)) {
+    std::cerr << "Failed to parse " << src << std::endl;
+    return false;
+  }
+  return writeTo(&node, dst);
 }
 
 std::string splitFileName(std::string path) {
@@ -209,22 +200,26 @@ int main(int argc, char **argv) {
   dst_path = (dst_path[0] == '/') ? dst_path : getCurrentDir() + dst_path;
 
   if (isFile(src_path) && !isDir(dst_path)) {
-    dumpProto(src_path, dst_path);
+    return dumpProto(src_path, dst_path) ? 0 : 1;
   } else if (isFile(src_path) && isDir(dst_path)) {
     std::string name = splitFileName(src_path);
-    dumpProto(src_path, dst_path + "/" + name + ".prototxt");
+    return dumpProto(src_path, dst_path + "/" + name + ".prototxt") ? 0 : 1;
   } else if (isDir(src_path) && isDir(dst_path)) {
     std::vector<std::string> all_files;
     std::vector<std::string> pb_files;
     listFiles(src_path, all_files);
     pb_files = grepExtPb(all_files);
+    bool success = true;
     for (int i = 0; i < pb_files.size(); ++i) {
       std::string name = splitFileName(pb_files[i]);
       std::string prefix = splitPrefix(src_path, pb_files[i]);
       makeDir(dst_path + prefix + "/");
-      dumpProto(src_path + prefix + "/" + name + ".pb",
-                dst_path + prefix + "/" + name + ".prototxt");
+      if (!dumpProto(src_path + prefix + "/" + name + ".pb",
+                     dst_path + prefix + "/" + name + ".prototxt")) {
+        success = false;
+      }
     }
+    return success ? 0 : 1;
   } else {
     std::cout << "Can't read in from " << src_path << " and write to " << dst_path << std::endl;
   }
